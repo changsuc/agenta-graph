@@ -1,0 +1,67 @@
+{
+  "name": "agy-codex-graph",
+  "displayName": "Agy-Codex Session Graph",
+  "description": "View Agy and Codex collaboration as a session graph in VS Code.",
+  "version": "0.1.0",
+  "publisher": "agy-codex",
+  "engines": { "vscode": "^1.96.0" },
+  "categories": ["Other"],
+  "main": "./out/extension.js",
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [
+      { "command": "agyCodexGraph.open", "title": "Agy-Codex: Open Session Graph" },
+      { "command": "agyCodexGraph.refresh", "title": "Refresh Sessions", "icon": "$(refresh)" },
+      { "command": "agyCodexGraph.openProject", "title": "Open Project", "icon": "$(folder-opened)" },
+      { "command": "agyCodexGraph.closeProject", "title": "Close Project", "icon": "$(close)" },
+      { "command": "agyCodexGraph.addTodo", "title": "Add Project Todo", "icon": "$(add)" },
+      { "command": "agyCodexGraph.toggleTodo", "title": "Toggle Todo Done", "icon": "$(check)" }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "agyCodexGraph", "title": "Agy-Codex", "icon": "media/activity.svg" }
+      ]
+    },
+    "views": {
+      "agyCodexGraph": [
+        { "id": "agyCodexGraph.sessions", "name": "Workspace Sessions" },
+        { "id": "agyCodexGraph.todos", "name": "Project Todos" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "agyCodexGraph.sessions",
+        "contents": "Sessions in this workspace appear here. You can also browse all projects in the graph.\n[Open Session Graph](command:agyCodexGraph.open)"
+      },
+      {
+        "view": "agyCodexGraph.todos",
+        "contents": "Track upcoming tasks and link them to Workflow Map nodes.\n[Add Project Todo](command:agyCodexGraph.addTodo)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "agyCodexGraph.open", "when": "view == agyCodexGraph.sessions" },
+        { "command": "agyCodexGraph.openProject", "when": "view == agyCodexGraph.sessions", "group": "navigation@1" },
+        { "command": "agyCodexGraph.refresh", "when": "view == agyCodexGraph.sessions", "group": "navigation@2" },
+        { "command": "agyCodexGraph.addTodo", "when": "view == agyCodexGraph.todos", "group": "navigation@1" },
+        { "command": "agyCodexGraph.refresh", "when": "view == agyCodexGraph.todos", "group": "navigation@2" }
+      ],
+      "view/item/context": [
+        { "command": "agyCodexGraph.closeProject", "when": "(view == agyCodexGraph.sessions || view == agyCodexGraph.todos) && viewItem == projectItem", "group": "inline" },
+        { "command": "agyCodexGraph.toggleTodo", "when": "view == agyCodexGraph.todos && viewItem == todoItem", "group": "inline" }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p . && node scripts/copy_entities.cjs",
+    "test": "npm run compile && node --test test/*.test.cjs",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.96.0",
+    "entities": "6.0.1",
+    "typescript": "^5.9.3"
+  }
+}

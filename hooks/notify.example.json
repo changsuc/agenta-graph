@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "min_turn_seconds": 20,
+  "notify_on_question": true,
+  "macos": {
+    "enabled": true,
+    "sound": "Glass",
+    "activate_bundle_id": "com.microsoft.VSCode"
+  },
+  "feishu": {
+    "enabled": false,
+    "webhook_url": "",
+    "secret": ""
+  }
+}

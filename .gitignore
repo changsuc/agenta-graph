@@ -1,0 +1,8 @@
+node_modules/
+out/
+*.vsix
+__pycache__/
+*.pyc
+.agy-codex/
+.DS_Store
+hooks/notify.json

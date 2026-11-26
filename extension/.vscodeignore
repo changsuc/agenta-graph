@@ -1,0 +1,11 @@
+.vscode/**
+.agy-codex/**
+.gitignore
+src/**
+test/**
+tsconfig.json
+package-lock.json
+**/*.vsix
+**/__pycache__/**
+out/**/*.js.map
+scripts/copy_entities.cjs
