@@ -1172,6 +1172,53 @@ test("round-trips project todos with priority sorting, workflow node linkage, an
   }
 });
 
+test("preserves unknown todo fields on round-trip and refuses to overwrite malformed todo.json", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-codex-todo-safe-"));
+  try {
+    const file = join(dir, ".agy-codex", "todo.json");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify({
+      version: 2,
+      project: dir,
+      custom_meta: { owner: "cmd-2" },
+      items: [
+        {
+          id: "todo-1",
+          title: "Keep extra fields",
+          status: "todo",
+          priority: "P0",
+          depends_on: ["todo-0"],
+          acceptance_criteria: "All tests pass",
+          evidence: { git_ref: "abc123" },
+        },
+      ],
+    }, null, 2) + "\n", "utf8");
+
+    await toggleTodoDone(dir, "todo-1");
+    await addTodo(dir, { title: "Second item", priority: "P1" });
+
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(saved.version, 2);
+    assert.deepEqual(saved.custom_meta, { owner: "cmd-2" });
+    assert.equal(saved.items.length, 2);
+    assert.equal(saved.items[0].status, "done");
+    assert.deepEqual(saved.items[0].depends_on, ["todo-0"]);
+    assert.equal(saved.items[0].acceptance_criteria, "All tests pass");
+    assert.deepEqual(saved.items[0].evidence, { git_ref: "abc123" });
+
+    // Malformed todo.json must never be silently overwritten by mutating ops.
+    const broken = "{ not valid json";
+    await writeFile(file, broken, "utf8");
+    await assert.rejects(() => addTodo(dir, { title: "Should fail" }), /malformed/i);
+    await assert.rejects(() => toggleTodoDone(dir, "todo-1"), /malformed/i);
+    await assert.rejects(() => updateTodo(dir, "todo-1", { note: "x" }), /malformed/i);
+    await assert.rejects(() => deleteTodo(dir, "todo-1"), /malformed/i);
+    assert.equal(await readFile(file, "utf8"), broken);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("manages plugin-opened and closed projects independently of VS Code workspace folders", () => {
   const ws = ["/tmp/proj-a", "/tmp/proj-b"];
   let state = normalizeManagedProjects(undefined);

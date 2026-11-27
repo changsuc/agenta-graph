@@ -87,6 +87,28 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py mark "<uuid>"
 - **Ongoing Long-Job Convention**: Even if a Codex turn has completed (`Execution: done`), whenever the session owns an active Slurm job, multi-round experiment, or unfinished milestone, mark it `in_progress` so `Workflow Map` (and its `Active` filter) keeps showing the green **`in-progress`** badge until it is finalized (`merge` / `park` / `abandon`).
 - **Terminal Outcome Required After `audit pass`**: `--event audit --status pass` only records the audit badge and does **not** clear a prior `in_progress` status in `graph.jsonl`. When the branch is actually merged, parked, or abandoned, always follow up with `--event merge --status merged` (or `park`/`abandon`) so `graph.jsonl` and `workflow.json` stay in sync.
 
+### 5. Commander Handling of Codex Questions (`pending`, `reply`, `watch`)
+When a Codex Desktop worker calls `request_user_input_async` (or `request_user_input`), it does not need to bypass Agy or silently guess—**Agy acts as the Commander** to triage and reply:
+
+```bash
+# Check all active project threads for unanswered Codex questions
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py pending \
+  --project "/path/to/project"
+
+# Reply programmatically as Commander (auto-skips safely if the user already answered manually in Codex Desktop)
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py reply "<uuid>" \
+  --call-id "<call_id>" --index 0 --auto-open --answer "<chosen_answer>"
+
+# Background watcher: exits immediately on any unanswered question or turn completion to wake Agy up
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py watch \
+  --project "/path/to/project" --events question,complete --timeout 3600
+```
+- **Automatic detection during `send`**: `drive_codex.py send` exits early with `STATUS: pending_question` (printing the exact question, options, and `reply` command) whenever Codex emits a new unanswered question mid-turn.
+- **Commander triage protocol**:
+  1. **Already answered manually by the user in Codex Desktop**: `pending` ignores it and `reply` prints `ALREADY_ANSWERED` and exits cleanly—zero conflict with manual clicks.
+  2. **Routine engineering decision** (mirror retry, minor resource/logging fallback): Agy decides directly and replies via `drive_codex.py reply`.
+  3. **Scientific, budget, or high-risk decision**: Agy presents the question and options to the user in the Agy UI (`ask_question` or concise text), then forwards the user's decision back to Codex via `drive_codex.py reply`.
+
 ## Recommended Supervision Loop (Agy + Codex + Workflow Graph)
 
 Combine four skills into a clean closed loop:

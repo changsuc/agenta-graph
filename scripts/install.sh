@@ -3,37 +3,140 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GEMINI_CONFIG="${GEMINI_CONFIG_DIR:-$HOME/.gemini/config}"
-MODE="${1:---symlink}" # --symlink (default) or --copy
+MODE="--symlink"
+ON_CONFLICT="abort" # abort | backup | force
+SKIP_EXTENSION=0
 
-echo "==> Installing agenta-graph skills and hooks into $GEMINI_CONFIG ($MODE)"
-mkdir -p "$GEMINI_CONFIG/skills" "$GEMINI_CONFIG/hooks"
+usage() {
+  cat <<'EOF'
+Usage: scripts/install.sh [options]
 
-for skill in read-codex-session audit-codex drive-codex workflow-graph; do
+Options:
+  --symlink         Install skills and hook as symlinks into the repo (default)
+  --copy            Install skills and hook as standalone copies
+  --backup          Back up any existing conflicting targets under $GEMINI_CONFIG/.backups/ before installing
+  --force           Overwrite existing conflicting targets without backup
+  --skip-extension  Only install skills and hook; skip building/installing the VS Code VSIX
+  -h, --help        Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --symlink|--copy) MODE="$1" ;;
+    --backup) ON_CONFLICT="backup" ;;
+    --force) ON_CONFLICT="force" ;;
+    --skip-extension) SKIP_EXTENSION=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+SKILLS=(read-codex-session audit-codex drive-codex workflow-graph)
+HOOK_SRC="$REPO_ROOT/hooks/notify_user.py"
+HOOK_DST="$GEMINI_CONFIG/hooks/notify_user.py"
+
+resolve_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+is_same_target() {
+  local src="$1"
+  local dst="$2"
+  if [[ "$MODE" == "--symlink" ]]; then
+    [[ -L "$dst" ]] && [[ "$(resolve_path "$dst")" == "$(resolve_path "$src")" ]]
+  else
+    [[ ! -L "$dst" && -e "$dst" ]] && diff -rq --exclude=__pycache__ "$src" "$dst" >/dev/null 2>&1
+  fi
+}
+
+# Pre-flight conflict check before touching anything
+conflicts=()
+for skill in "${SKILLS[@]}"; do
   src="$REPO_ROOT/skills/$skill"
   dst="$GEMINI_CONFIG/skills/$skill"
-  rm -rf "$dst"
+  if [[ -e "$dst" || -L "$dst" ]] && ! is_same_target "$src" "$dst"; then
+    conflicts+=("skill:$skill|$src|$dst")
+  fi
+done
+if [[ -e "$HOOK_DST" || -L "$HOOK_DST" ]] && ! is_same_target "$HOOK_SRC" "$HOOK_DST"; then
+  conflicts+=("hook:notify_user.py|$HOOK_SRC|$HOOK_DST")
+fi
+
+if [[ ${#conflicts[@]} -gt 0 && "$ON_CONFLICT" == "abort" ]]; then
+  echo "ERROR: Refusing to overwrite existing targets in $GEMINI_CONFIG:" >&2
+  for entry in "${conflicts[@]}"; do
+    IFS='|' read -r label src dst <<< "$entry"
+    echo "  - $label -> $dst" >&2
+    if [[ -e "$dst" && ! -L "$dst" ]]; then
+      if diff -rq --exclude=__pycache__ "$src" "$dst" >/dev/null 2>&1; then
+        echo "      (identical contents, currently a standalone copy rather than a symlink)" >&2
+      else
+        echo "      (LOCAL DIFFERENCES DETECTED! Inspect with: diff -ru --exclude=__pycache__ \"$src\" \"$dst\")" >&2
+      fi
+    elif [[ -L "$dst" ]]; then
+      echo "      (currently symlinked to $(readlink "$dst"))" >&2
+    fi
+  done
+  echo "" >&2
+  echo "Re-run with --backup to move existing targets safely into $GEMINI_CONFIG/.backups/ before installing," >&2
+  echo "or --force to overwrite them directly." >&2
+  exit 1
+fi
+
+BACKUP_ROOT=""
+if [[ ${#conflicts[@]} -gt 0 && "$ON_CONFLICT" == "backup" ]]; then
+  BACKUP_ROOT="$GEMINI_CONFIG/.backups/agenta-graph-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$BACKUP_ROOT/skills" "$BACKUP_ROOT/hooks"
+  echo "==> Backing up existing targets to $BACKUP_ROOT"
+fi
+
+install_item() {
+  local kind="$1" # skills | hooks
+  local name="$2"
+  local src="$3"
+  local dst="$4"
+
+  if is_same_target "$src" "$dst"; then
+    echo "  $kind/$name -> $dst (already up to date)"
+    return
+  fi
+
+  if [[ -e "$dst" || -L "$dst" ]]; then
+    if [[ "$ON_CONFLICT" == "backup" ]]; then
+      mv "$dst" "$BACKUP_ROOT/$kind/$name"
+    else
+      rm -rf "$dst"
+    fi
+  fi
+
   if [[ "$MODE" == "--copy" ]]; then
     cp -R "$src" "$dst"
   else
     ln -s "$src" "$dst"
   fi
-  echo "  skill: $skill -> $dst"
+  echo "  $kind/$name -> $dst"
+}
+
+echo "==> Installing agenta-graph skills and hooks into $GEMINI_CONFIG ($MODE)"
+mkdir -p "$GEMINI_CONFIG/skills" "$GEMINI_CONFIG/hooks"
+
+for skill in "${SKILLS[@]}"; do
+  install_item "skills" "$skill" "$REPO_ROOT/skills/$skill" "$GEMINI_CONFIG/skills/$skill"
 done
 
-hook_src="$REPO_ROOT/hooks/notify_user.py"
-hook_dst="$GEMINI_CONFIG/hooks/notify_user.py"
-rm -f "$hook_dst"
-if [[ "$MODE" == "--copy" ]]; then
-  cp "$hook_src" "$hook_dst"
-else
-  ln -s "$hook_src" "$hook_dst"
-fi
-chmod +x "$hook_src"
-echo "  hook:  notify_user.py -> $hook_dst"
+chmod +x "$HOOK_SRC"
+install_item "hooks" "notify_user.py" "$HOOK_SRC" "$HOOK_DST"
 
 if [[ ! -f "$GEMINI_CONFIG/notify.json" ]]; then
   cp "$REPO_ROOT/hooks/notify.example.json" "$GEMINI_CONFIG/notify.json"
   echo "  config: created $GEMINI_CONFIG/notify.json from example"
+fi
+
+if [[ "$SKIP_EXTENSION" -eq 1 ]]; then
+  echo "==> Done (--skip-extension set)."
+  exit 0
 fi
 
 echo "==> Building and packaging VS Code extension"

@@ -202,6 +202,113 @@ def count_lines(path: str) -> int:
         return sum(1 for _ in f)
 
 
+QUESTION_REPLY_RE = re.compile(
+    r"<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>",
+    re.S,
+)
+
+
+def extract_pending_questions(rollout_path: str, after_line: int = 0) -> List[Dict]:
+    """Scan a rollout JSONL and return unanswered request_user_input* questions.
+
+    Matches each request_user_input(_async) call against any subsequent
+    <send_user_message_question_reply> user message (whether clicked manually in
+    Codex Desktop or sent via `drive_codex.py reply`). If `after_line > 0`, only
+    returns unanswered questions whose function_call appeared strictly after
+    `after_line` (1-indexed line number).
+    """
+    if not rollout_path or not os.path.exists(rollout_path):
+        return []
+    asked: List[Dict] = []
+    answered_item_ids = set()
+    answered_call_ids = set()
+
+    with open(rollout_path, "r", encoding="utf-8", errors="replace") as f:
+        for line_no, raw in enumerate(f, 1):
+            try:
+                ev = json.loads(raw)
+            except Exception:
+                continue
+            ev_type = ev.get("type")
+            payload = ev.get("payload") or {}
+            if ev_type == "response_item":
+                ptype = payload.get("type")
+                if ptype == "function_call" and payload.get("name") in ("request_user_input_async", "request_user_input"):
+                    tool_name = payload.get("name")
+                    call_id = payload.get("call_id") or ""
+                    raw_args = payload.get("arguments") or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    except Exception:
+                        parsed_args = {}
+                    qlist = parsed_args.get("questions") or []
+                    if not isinstance(qlist, list):
+                        qlist = []
+                    for idx, q in enumerate(qlist):
+                        if not isinstance(q, dict):
+                            continue
+                        qtext = q.get("title") or q.get("question") or q.get("prompt") or ""
+                        opts = q.get("options") or []
+                        q_item_id = json.dumps([tool_name, call_id, idx], ensure_ascii=False, separators=(",", ":"))
+                        asked.append({
+                            "tool_name": tool_name,
+                            "call_id": call_id,
+                            "index": idx,
+                            "question_item_id": q_item_id,
+                            "question": qtext,
+                            "options": opts,
+                            "line_no": line_no,
+                            "timestamp": ev.get("timestamp") or "",
+                        })
+                elif ptype == "message" and payload.get("role") == "user":
+                    for part in payload.get("content") or []:
+                        text = part.get("text") or ""
+                        for m in QUESTION_REPLY_RE.finditer(text):
+                            try:
+                                items = json.loads(m.group(1))
+                            except Exception:
+                                continue
+                            if isinstance(items, list):
+                                for it in items:
+                                    if isinstance(it, dict):
+                                        qid = it.get("questionItemId")
+                                        if qid:
+                                            answered_item_ids.add(qid)
+                                            try:
+                                                qmeta = json.loads(qid)
+                                                if isinstance(qmeta, list) and len(qmeta) >= 2:
+                                                    answered_call_ids.add(qmeta[1])
+                                            except Exception:
+                                                pass
+
+    pending = []
+    for q in asked:
+        if q["question_item_id"] in answered_item_ids:
+            continue
+        if q["line_no"] <= after_line:
+            continue
+        pending.append(q)
+    return pending
+
+
+def format_pending_questions(thread: Dict[str, str], questions: List[Dict]) -> str:
+    lines = []
+    for q in questions:
+        lines.append(
+            f"PENDING_QUESTION | thread={thread['id']} | title={thread['title'][:60]} | "
+            f"call_id={q['call_id']} | index={q['index']} | line={q['line_no']}"
+        )
+        lines.append(f"  Question: {q['question']}")
+        if q["options"]:
+            for i, opt in enumerate(q["options"], 1):
+                lines.append(f"  Option {i}: {opt}")
+        lines.append(
+            f"  Reply cmd: python3 {os.path.abspath(__file__)} reply {thread['id']} "
+            f"--call-id {q['call_id']} --index {q['index']} --auto-open --answer \"<chosen_answer>\""
+        )
+    return "\n".join(lines)
+
+
 def queue_thread_message(codex: str, tid: str, message: str, auto_open: bool = False) -> str:
     """Queue a message with `codex queue --resume`, surfacing stderr warnings."""
     p = subprocess.run(
@@ -232,8 +339,9 @@ def wait_for_turn_complete(
     timeout: int,
     poll: float = 1.5,
     start_timeout: Optional[float] = None,
+    stop_on_question: bool = True,
 ) -> Tuple[bool, str, int]:
-    """Wait until a task_complete or turn_aborted event appears after start_lines.
+    """Wait until task_complete, turn_aborted, or an unanswered question appears after start_lines.
 
     If start_timeout is set and rollout_path shows zero new lines past start_timeout
     seconds, fail fast with status='not_started' instead of waiting the full timeout.
@@ -259,6 +367,10 @@ def wait_for_turn_complete(
                         ev_type = ev.get("payload", {}).get("type")
                         if ev_type in ("task_complete", "turn_aborted"):
                             return True, ev_type, last_count
+                if stop_on_question:
+                    pending = extract_pending_questions(rollout_path, after_line=start_lines)
+                    if pending:
+                        return True, "pending_question", last_count
         if (not saw_activity) and start_timeout is not None and start_timeout > 0:
             if (time.time() - started_wait_at) >= start_timeout:
                 return False, "not_started", last_count
@@ -338,7 +450,12 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     effective_start_timeout = args.start_timeout if (warn and args.start_timeout > 0) else None
     ok, status, total_lines = wait_for_turn_complete(
-        rollout, start_lines, timeout=args.timeout, poll=args.poll, start_timeout=effective_start_timeout
+        rollout,
+        start_lines,
+        timeout=args.timeout,
+        poll=args.poll,
+        start_timeout=effective_start_timeout,
+        stop_on_question=not args.ignore_questions,
     )
     if status == "not_started":
         print(f"STATUS: not_started | total_lines={total_lines} (new=0)")
@@ -348,6 +465,24 @@ def cmd_send(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(3)
+    if status == "pending_question":
+        pending = extract_pending_questions(rollout, after_line=start_lines)
+        append_graph_event(thread["cwd"], {
+            "event": "question_pending",
+            "thread_id": tid,
+            "parent_id": "agy-main",
+            "branch": args.branch or tid[:8],
+            "title": thread["title"][:80],
+            "status": "pending_question",
+            "summary": pending[0]["question"][:160] if pending else "",
+            "rollout_path": rollout,
+        })
+        print(f"STATUS: pending_question | total_lines={total_lines} (new={total_lines - start_lines})")
+        print("=== PENDING QUESTIONS ===")
+        print(format_pending_questions(thread, pending))
+        print("=== INCREMENTAL OUTPUT ===")
+        print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools))
+        return
     append_graph_event(thread["cwd"], {
         "event": "turn_done",
         "thread_id": tid,
@@ -525,6 +660,268 @@ def cmd_mark(args: argparse.Namespace) -> None:
             run_workflow_sync(wf_cmd)
 
 
+def resolve_watch_threads(project_dir: Optional[str], targets: Optional[List[str]]) -> List[Dict[str, str]]:
+    """Resolve explicit target threads, or active project threads (workflow in_progress + recent)."""
+    seen = set()
+    threads: List[Dict[str, str]] = []
+    abs_proj = os.path.abspath(project_dir) if project_dir else None
+
+    if targets:
+        for t in targets:
+            th = resolve_desktop_thread(t, cwd_filter=abs_proj)
+            if th["id"] not in seen:
+                seen.add(th["id"])
+                threads.append(th)
+        return threads
+
+    if abs_proj:
+        wf_path = Path(abs_proj) / ".agy-codex" / "workflow.json"
+        if wf_path.exists():
+            try:
+                wf = json.loads(wf_path.read_text(encoding="utf-8"))
+                for node in wf.get("nodes") or []:
+                    if node.get("outcome") == "in_progress" and node.get("session_id"):
+                        sid = node["session_id"]
+                        if sid not in seen:
+                            try:
+                                th = resolve_desktop_thread(sid, cwd_filter=abs_proj)
+                                seen.add(th["id"])
+                                threads.append(th)
+                            except SystemExit:
+                                pass
+            except Exception:
+                pass
+        rows = query_db(
+            "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
+            "WHERE source = 'vscode' AND cwd = ? ORDER BY updated_at DESC LIMIT 8",
+            (abs_proj,),
+        )
+    else:
+        rows = query_db(
+            "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
+            "WHERE source = 'vscode' ORDER BY updated_at DESC LIMIT 8"
+        )
+    for r in rows:
+        if r[0] not in seen:
+            seen.add(r[0])
+            threads.append({
+                "id": r[0], "title": r[1] or "", "cwd": r[2] or "",
+                "source": r[3] or "", "rollout_path": r[4] or "", "updated_at": fmt_ts(r[5]),
+            })
+    return threads
+
+
+def cmd_pending(args: argparse.Namespace) -> None:
+    targets = [args.target] if args.target else None
+    threads = resolve_watch_threads(args.project, targets)
+    all_pending = []
+    for th in threads:
+        qs = extract_pending_questions(th["rollout_path"])
+        for q in qs:
+            all_pending.append({"thread": th, **q})
+
+    if args.json:
+        out = [
+            {
+                "thread_id": item["thread"]["id"],
+                "title": item["thread"]["title"],
+                "cwd": item["thread"]["cwd"],
+                "call_id": item["call_id"],
+                "tool_name": item["tool_name"],
+                "index": item["index"],
+                "question_item_id": item["question_item_id"],
+                "question": item["question"],
+                "options": item["options"],
+                "line_no": item["line_no"],
+                "timestamp": item["timestamp"],
+            }
+            for item in all_pending
+        ]
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+
+    if not all_pending:
+        print(f"No pending questions across {len(threads)} checked thread(s).")
+        return
+    by_tid: Dict[str, Tuple[Dict[str, str], List[Dict]]] = {}
+    for item in all_pending:
+        tid = item["thread"]["id"]
+        if tid not in by_tid:
+            by_tid[tid] = (item["thread"], [])
+        by_tid[tid][1].append(item)
+    for th, qs in by_tid.values():
+        print(format_pending_questions(th, qs))
+
+
+def cmd_reply(args: argparse.Namespace) -> None:
+    codex = find_codex_bin()
+    thread = resolve_desktop_thread(args.target, cwd_filter=args.cwd)
+    tid = thread["id"]
+    rollout = thread["rollout_path"]
+    pending = extract_pending_questions(rollout)
+
+    selected = None
+    if args.call_id:
+        for q in pending:
+            if q["call_id"] == args.call_id and q["index"] == args.index:
+                selected = q
+                break
+        if not selected:
+            print(
+                f"ALREADY_ANSWERED: thread={tid} call_id={args.call_id} index={args.index} "
+                f"(already answered manually or not found; skipping duplicate reply)."
+            )
+            return
+    else:
+        if not pending:
+            print(f"ALREADY_ANSWERED: thread={tid} has no pending unanswered questions (skipping).")
+            return
+        if len(pending) > 1:
+            print(format_pending_questions(thread, pending), file=sys.stderr)
+            sys.exit("ERROR: Multiple pending questions found; pass --call-id (and --index if needed).")
+        selected = pending[0]
+
+    answer = load_text_arg(args.answer, args.answer_file, args.stdin, "--answer / --answer-file / --stdin").strip()
+    payload_items = [{
+        "questionItemId": selected["question_item_id"],
+        "question": selected["question"],
+        "answer": answer,
+    }]
+    reply_msg = (
+        "<send_user_message_question_reply>\n"
+        + json.dumps(payload_items, ensure_ascii=False)
+        + "\n</send_user_message_question_reply>"
+    )
+
+    start_lines = count_lines(rollout)
+    warn = queue_thread_message(codex, tid, reply_msg, auto_open=args.auto_open)
+    print(
+        f"REPLIED -> thread={tid} | call_id={selected['call_id']} | index={selected['index']} | "
+        f"answer={answer!r} | start_line={start_lines}"
+    )
+    if warn and not args.auto_open:
+        print(f"HINT: If the session was evicted from Codex Desktop memory, wake it via: open \"codex://threads/{tid}\"", file=sys.stderr)
+
+    append_graph_event(thread["cwd"], {
+        "event": "question_replied",
+        "thread_id": tid,
+        "parent_id": "agy-main",
+        "branch": args.branch or tid[:8],
+        "title": thread["title"][:80],
+        "status": "running",
+        "call_id": selected["call_id"],
+        "question_item_id": selected["question_item_id"],
+        "summary": f"Q: {selected['question'][:80]} -> A: {answer[:60]}",
+        "rollout_path": rollout,
+    })
+
+    if args.no_wait:
+        print(f"Next incremental read: --from-line {start_lines + 1}")
+        return
+
+    effective_start_timeout = args.start_timeout if (warn and args.start_timeout > 0) else None
+    ok, status, total_lines = wait_for_turn_complete(
+        rollout,
+        start_lines,
+        timeout=args.timeout,
+        poll=args.poll,
+        start_timeout=effective_start_timeout,
+        stop_on_question=True,
+    )
+    if status == "not_started":
+        print(f"STATUS: not_started | total_lines={total_lines} (new=0)")
+        sys.exit(3)
+    if status == "pending_question":
+        new_pending = extract_pending_questions(rollout, after_line=start_lines)
+        print(f"STATUS: pending_question | total_lines={total_lines} (new={total_lines - start_lines})")
+        print("=== PENDING QUESTIONS ===")
+        print(format_pending_questions(thread, new_pending))
+        return
+    print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
+    print("=== INCREMENTAL OUTPUT ===")
+    print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools))
+    if not ok:
+        sys.exit(2)
+
+
+def cmd_watch(args: argparse.Namespace) -> None:
+    """Watch active Codex threads and exit immediately on an unanswered question or turn completion."""
+    wanted_events = {e.strip() for e in args.events.split(",") if e.strip()}
+    ignore_call_ids = set(args.ignore_call_ids or [])
+    threads = resolve_watch_threads(args.project, args.threads)
+    if not threads:
+        sys.exit("ERROR: No Desktop threads resolved to watch.")
+
+    # Auto-ignore call_ids already replied to via `drive_codex.py reply` (recorded in graph.jsonl)
+    for th in threads:
+        ledger = Path(th["cwd"]) / ".agy-codex" / "graph.jsonl"
+        if ledger.exists():
+            try:
+                for raw in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+                    rec = json.loads(raw)
+                    if rec.get("event") == "question_replied" and rec.get("call_id"):
+                        ignore_call_ids.add(rec["call_id"])
+            except Exception:
+                pass
+
+    def active_pending(rollout_path: str) -> List[Dict]:
+        return [q for q in extract_pending_questions(rollout_path) if q["call_id"] not in ignore_call_ids]
+
+    # 1. Immediate check for already-pending unanswered questions
+    if "question" in wanted_events:
+        for th in threads:
+            qs = active_pending(th["rollout_path"])
+            if qs:
+                print(f"EVENT: pending_question | thread={th['id']} | title={th['title'][:60]}")
+                print(format_pending_questions(th, qs))
+                return
+
+    # 2. Snapshot current line counts and poll for new events
+    baselines = {th["id"]: count_lines(th["rollout_path"]) for th in threads}
+    print(
+        f"WATCHING {len(threads)} thread(s) for events={sorted(wanted_events)} "
+        f"(poll={args.poll}s, timeout={args.timeout}s, ignored_calls={len(ignore_call_ids)}): "
+        + ", ".join(f"{th['id'][:8]}@L{baselines[th['id']]}" for th in threads),
+        flush=True,
+    )
+
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        time.sleep(args.poll)
+        for th in threads:
+            tid = th["id"]
+            rollout = th["rollout_path"]
+            base = baselines[tid]
+            if not rollout or not os.path.exists(rollout):
+                continue
+            with open(rollout, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            total = len(lines)
+            if total <= base:
+                continue
+            if "question" in wanted_events:
+                qs = active_pending(rollout)
+                if qs:
+                    print(f"EVENT: pending_question | thread={tid} | title={th['title'][:60]} | total_lines={total}")
+                    print(format_pending_questions(th, qs))
+                    return
+            if "complete" in wanted_events:
+                for ln in lines[base:]:
+                    try:
+                        ev = json.loads(ln)
+                    except Exception:
+                        continue
+                    if ev.get("type") == "event_msg":
+                        ev_type = ev.get("payload", {}).get("type")
+                        if ev_type in ("task_complete", "turn_aborted"):
+                            print(f"EVENT: {ev_type} | thread={tid} | title={th['title'][:60]} | total_lines={total} (new={total - base})")
+                            print("=== INCREMENTAL OUTPUT ===")
+                            print(read_incremental(tid, base + 1, show_tools=not args.no_tools))
+                            return
+    print(f"EVENT: timeout after {args.timeout}s across {len(threads)} thread(s).")
+    sys.exit(2)
+
+
 def cmd_children(args: argparse.Namespace) -> None:
     parent = resolve_desktop_thread(args.parent, cwd_filter=args.cwd)
     pid = parent["id"]
@@ -561,6 +958,7 @@ def main() -> None:
     p_send.add_argument("--auto-open", action="store_true", help="On macOS, open codex://threads/<id> if queue --resume emits a warning")
     p_send.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
     p_send.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
+    p_send.add_argument("--ignore-questions", action="store_true", help="Keep waiting even if Codex emits request_user_input_async")
     p_send.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_send.set_defaults(func=cmd_send)
 
@@ -604,6 +1002,39 @@ def main() -> None:
     p_ch.add_argument("parent", help="Parent thread UUID, @latest, or title substring")
     p_ch.add_argument("--cwd", help="Optional CWD filter")
     p_ch.set_defaults(func=cmd_children)
+
+    p_pend = sub.add_parser("pending", help="List unanswered request_user_input* questions across active Desktop sessions")
+    p_pend.add_argument("--project", help="Project directory (checks workflow in_progress + recent project threads)")
+    p_pend.add_argument("--target", help="Optional single thread UUID, @latest, or title substring")
+    p_pend.add_argument("--json", action="store_true", help="Output pending questions as JSON")
+    p_pend.set_defaults(func=cmd_pending)
+
+    p_reply = sub.add_parser("reply", help="Answer a pending request_user_input* question as Commander (skips safely if already answered manually)")
+    p_reply.add_argument("target", help="Thread UUID, @latest, or title substring")
+    p_reply.add_argument("-a", "--answer", help="Answer text to send")
+    p_reply.add_argument("-f", "--answer-file", help="Read answer text from file")
+    p_reply.add_argument("--stdin", action="store_true", help="Read answer text from stdin")
+    p_reply.add_argument("--call-id", help="Specific request_user_input call_id (optional when only 1 question is pending)")
+    p_reply.add_argument("--index", type=int, default=0, help="Question index within the call (default: 0)")
+    p_reply.add_argument("--cwd", help="Optional CWD filter")
+    p_reply.add_argument("--no-wait", action="store_true", help="Queue reply asynchronously without waiting")
+    p_reply.add_argument("--timeout", type=int, default=600, help="Wait timeout in seconds (default: 600)")
+    p_reply.add_argument("--start-timeout", type=int, default=20, help="Fast-fail seconds on queue --resume warning (default: 20)")
+    p_reply.add_argument("--auto-open", action="store_true", help="On macOS, open codex://threads/<id> if queue --resume warns")
+    p_reply.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
+    p_reply.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
+    p_reply.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
+    p_reply.set_defaults(func=cmd_reply)
+
+    p_watch = sub.add_parser("watch", help="Watch active Desktop sessions and exit immediately on an unanswered question or turn completion")
+    p_watch.add_argument("--project", help="Project directory (watches workflow in_progress + recent project threads)")
+    p_watch.add_argument("--threads", nargs="+", help="Explicit thread UUIDs, keywords, or @latest to watch")
+    p_watch.add_argument("--events", default="question,complete", help="Comma-separated events to wake on: question,complete (default: question,complete)")
+    p_watch.add_argument("--poll", type=float, default=3.0, help="Poll interval in seconds (default: 3.0)")
+    p_watch.add_argument("--timeout", type=int, default=3600, help="Max watch duration in seconds (default: 3600)")
+    p_watch.add_argument("--ignore-call-ids", nargs="+", help="Question call_ids to ignore (e.g. already replied in follow-up queue)")
+    p_watch.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
+    p_watch.set_defaults(func=cmd_watch)
 
     args = parser.parse_args()
     args.func(args)
