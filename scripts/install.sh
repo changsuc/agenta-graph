@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GEMINI_CONFIG="${GEMINI_CONFIG_DIR:-$HOME/.gemini/config}"
+CODEX_CONFIG="${CODEX_HOME:-$HOME/.codex}"
 MODE="--symlink"
 ON_CONFLICT="abort" # abort | backup | force
 SKIP_EXTENSION=0
@@ -34,6 +35,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 SKILLS=(read-codex-session audit-codex drive-codex drive-agy workflow-graph)
+CODEX_SKILLS=(audit-agy)
 HOOK_SRC="$REPO_ROOT/hooks/notify_user.py"
 HOOK_DST="$GEMINI_CONFIG/hooks/notify_user.py"
 
@@ -63,6 +65,13 @@ done
 if [[ -e "$HOOK_DST" || -L "$HOOK_DST" ]] && ! is_same_target "$HOOK_SRC" "$HOOK_DST"; then
   conflicts+=("hook:notify_user.py|$HOOK_SRC|$HOOK_DST")
 fi
+for cskill in "${CODEX_SKILLS[@]}"; do
+  src="$REPO_ROOT/codex-skills/$cskill"
+  dst="$CODEX_CONFIG/skills/$cskill"
+  if [[ -e "$dst" || -L "$dst" ]] && ! is_same_target "$src" "$dst"; then
+    conflicts+=("codex-skill:$cskill|$src|$dst")
+  fi
+done
 
 if [[ ${#conflicts[@]} -gt 0 && "$ON_CONFLICT" == "abort" ]]; then
   echo "ERROR: Refusing to overwrite existing targets in $GEMINI_CONFIG:" >&2
@@ -88,7 +97,7 @@ fi
 BACKUP_ROOT=""
 if [[ ${#conflicts[@]} -gt 0 && "$ON_CONFLICT" == "backup" ]]; then
   BACKUP_ROOT="$GEMINI_CONFIG/.backups/agenta-graph-$(date +%Y%m%d-%H%M%S)"
-  mkdir -p "$BACKUP_ROOT/skills" "$BACKUP_ROOT/hooks"
+  mkdir -p "$BACKUP_ROOT/skills" "$BACKUP_ROOT/hooks" "$BACKUP_ROOT/codex-skills"
   echo "==> Backing up existing targets to $BACKUP_ROOT"
 fi
 
@@ -119,11 +128,15 @@ install_item() {
   echo "  $kind/$name -> $dst"
 }
 
-echo "==> Installing agenta-graph skills and hooks into $GEMINI_CONFIG ($MODE)"
-mkdir -p "$GEMINI_CONFIG/skills" "$GEMINI_CONFIG/hooks"
+echo "==> Installing agenta-graph skills and hooks into $GEMINI_CONFIG and $CODEX_CONFIG ($MODE)"
+mkdir -p "$GEMINI_CONFIG/skills" "$GEMINI_CONFIG/hooks" "$CODEX_CONFIG/skills"
 
 for skill in "${SKILLS[@]}"; do
   install_item "skills" "$skill" "$REPO_ROOT/skills/$skill" "$GEMINI_CONFIG/skills/$skill"
+done
+
+for cskill in "${CODEX_SKILLS[@]}"; do
+  install_item "codex-skills" "$cskill" "$REPO_ROOT/codex-skills/$cskill" "$CODEX_CONFIG/skills/$cskill"
 done
 
 chmod +x "$HOOK_SRC"

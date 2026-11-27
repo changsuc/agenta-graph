@@ -109,6 +109,25 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py watch \
   2. **Routine engineering decision** (mirror retry, minor resource/logging fallback): Agy decides directly and replies via `drive_codex.py reply`.
   3. **Scientific, budget, or high-risk decision**: Agy presents the question and options to the user in the Agy UI (`ask_question` or concise text), then forwards the user's decision back to Codex via `drive_codex.py reply`.
 
+### 6. Risk-Triggered Independent Cross-Model Review (`review`)
+Do **not** waste turns having two models polish every trivial prompt. Reserve cross-model review for **high-risk architecture plans, schema/install changes, or major Agy-authored patches**:
+
+```bash
+# Spawn a clean read-only Codex review session against an Agy conversation + real codebase
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py review \
+  --project "/path/to/project" \
+  --agy-conversation "<agy_conversation_id>" \
+  --focus "核查 install.sh 防覆盖逻辑与 todo.ts 扩展字段往返是否有遗漏" \
+  --files "repo/scripts/install.sh" "repo/extension/src/todo.ts" \
+  --auto-open \
+  --workflow-node "s3-review" \
+  --workflow-from "m-iter14" \
+  --workflow-stage "S3"
+```
+- Automatically runs `drive_agy.py summary <agy_conversation_id>` and frames a plain-Chinese, read-only, zero-jargon review prompt targeting Gemini's real blind spots (optimistic completion claims, skipped edge cases, unsynced copies, over-engineering).
+- Pass `--dry-run` to preview the exact review prompt before dispatching, or `--thread <codex_uuid>` to reuse an existing reviewer session.
+- Conversely, inside Codex Desktop, the user can also invoke Codex's own `$audit-agy` skill (`~/.codex/skills/audit-agy/`) to pull and audit any Agy session directly.
+
 ## Recommended Supervision Loop (Agy + Codex + Workflow Graph)
 
 Combine four skills into a clean closed loop:

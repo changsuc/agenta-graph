@@ -30,8 +30,10 @@ from typing import Dict, List, Optional, Tuple
 _SKILLS_ROOT = Path(__file__).resolve().parents[2]
 _LOCAL_READ_SESSION = _SKILLS_ROOT / "read-codex-session" / "scripts" / "read_session.py"
 _LOCAL_WORKFLOW_GRAPH = _SKILLS_ROOT / "workflow-graph" / "scripts" / "workflow_graph.py"
+_LOCAL_DRIVE_AGY = _SKILLS_ROOT / "drive-agy" / "scripts" / "drive_agy.py"
 READ_SESSION_SCRIPT = str(_LOCAL_READ_SESSION) if _LOCAL_READ_SESSION.is_file() else os.path.expanduser("~/.gemini/config/skills/read-codex-session/scripts/read_session.py")
 WORKFLOW_GRAPH_SCRIPT = str(_LOCAL_WORKFLOW_GRAPH) if _LOCAL_WORKFLOW_GRAPH.is_file() else os.path.expanduser("~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py")
+DRIVE_AGY_SCRIPT = str(_LOCAL_DRIVE_AGY) if _LOCAL_DRIVE_AGY.is_file() else os.path.expanduser("~/.gemini/config/skills/drive-agy/scripts/drive_agy.py")
 DEFAULT_CODEX_CANDIDATES = [
     os.environ.get("CODEX_BIN", ""),
     shutil.which("codex") or "",
@@ -936,6 +938,128 @@ def cmd_children(args: argparse.Namespace) -> None:
         print(f"{cid} | {fmt_ts(upd)} | {rpath} | {src}")
 
 
+def build_review_prompt(
+    project_dir: str,
+    focus: str,
+    proposal_text: str,
+    agy_summary: str,
+    files: List[str],
+) -> str:
+    sections = [
+        "请对以下由 Agy (Gemini) 完成或起草的方案/改动做一次**只读独立复核**（不要修改任何文件，不要提交 commit）。",
+        "",
+        "## 审查原则（必须遵守）",
+        "1. **先核对真实代码再下结论**：检查项目里的实际文件、`git status`、`git diff` 和测试情况，重点抓 Gemini 容易漏掉的问题（如过度乐观的完成声明、边缘分支未处理、副本未同步、保存时丢字段、或者为小工具做过度设计）。",
+        "2. **按项目实际规模评判**：结合当前单人/小规模科研与本地工具的使用场景，不要用大厂多人分布式数据库的标准吹毛求疵。",
+        "3. **用大白话直接说重点**：禁止律师式免责声明，禁止堆砌生造工程黑话；每个问题直接说清楚「具体在哪、会出什么真实后果、最小怎么修」。",
+        "",
+        "## 输出结构（3 段即可）",
+        "1. **一句话结论**（可直接放行 / 修完几个点可放行 / 建议推倒重来）。",
+        "2. **必须先修的真实问题**（按严重度列举，每条附具体文件路径与原因；没有就直说没有）。",
+        "3. **过度设计或可删减部分 + 最小下一步**（直接给出删减/简化的建议）。",
+    ]
+    if focus:
+        sections += ["", "## 本次重点核查目标", focus]
+    if files:
+        sections += ["", "## 建议优先查看的文件", *[f"- `{fp}`" for fp in files]]
+    if agy_summary:
+        sections += ["", "## Agy 会话摘要（来自 drive_agy.py summary）", agy_summary]
+    if proposal_text:
+        sections += ["", "## 待复核方案 / 说明", proposal_text]
+    sections += ["", f"目标项目目录：`{os.path.abspath(project_dir)}`"]
+    return "\n".join(sections).strip() + "\n"
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    project_dir = os.path.abspath(args.project)
+    proposal_text = ""
+    if args.stdin:
+        proposal_text = sys.stdin.read().strip()
+    elif args.proposal_file:
+        proposal_text = Path(args.proposal_file).read_text(encoding="utf-8").strip()
+    elif args.proposal:
+        proposal_text = args.proposal.strip()
+
+    agy_summary = ""
+    if args.agy_conversation:
+        if not os.path.isfile(DRIVE_AGY_SCRIPT):
+            sys.exit(f"ERROR: drive_agy.py not found at {DRIVE_AGY_SCRIPT}")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                DRIVE_AGY_SCRIPT,
+                "summary",
+                args.agy_conversation.strip(),
+                "-t",
+                str(args.agy_tail),
+                "--max-chars",
+                "1600",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            sys.exit(f"ERROR: Failed to summarize Agy conversation {args.agy_conversation}: {proc.stderr.strip() or proc.stdout.strip()}")
+        agy_summary = proc.stdout.strip()
+
+    if not proposal_text and not agy_summary and not args.focus:
+        sys.exit("ERROR: Provide at least one of --agy-conversation, --proposal / --proposal-file / --stdin, or --focus.")
+
+    prompt = build_review_prompt(
+        project_dir=project_dir,
+        focus=(args.focus or "").strip(),
+        proposal_text=proposal_text,
+        agy_summary=agy_summary,
+        files=args.files or [],
+    )
+    if args.dry_run:
+        print(prompt)
+        return
+
+    if args.thread:
+        send_args = argparse.Namespace(
+            target=args.thread,
+            message=prompt,
+            message_file=None,
+            stdin=False,
+            cwd=project_dir,
+            no_wait=args.no_wait,
+            timeout=args.timeout,
+            start_timeout=args.start_timeout,
+            auto_open=args.auto_open,
+            poll=args.poll,
+            no_tools=args.no_tools,
+            ignore_questions=False,
+            branch=args.branch,
+        )
+        cmd_send(send_args)
+    else:
+        title = args.title or f"独立复核：{(args.focus or args.agy_conversation or 'Agy 方案')[:48]}"
+        new_args = argparse.Namespace(
+            project=project_dir,
+            title=title,
+            branch=args.branch,
+            prompt=prompt,
+            prompt_file=None,
+            stdin=False,
+            launcher=args.launcher,
+            no_wait_new=args.no_wait,
+            timeout=args.timeout,
+            start_timeout=args.start_timeout,
+            auto_open=args.auto_open,
+            poll=args.poll,
+            workflow_node=args.workflow_node,
+            workflow_from=args.workflow_from,
+            workflow_kind=args.workflow_kind,
+            workflow_stage=args.workflow_stage,
+            workflow_edge=args.workflow_edge,
+            workflow_edge_label=args.workflow_edge_label or "跨模型复核",
+            workflow_outcome=args.workflow_outcome,
+            workflow_summary=args.workflow_summary or f"Codex 只读独立复核：{title}",
+        )
+        cmd_new(new_args)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Drive OpenAI Codex Desktop sessions from Agy.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1035,6 +1159,36 @@ def main() -> None:
     p_watch.add_argument("--ignore-call-ids", nargs="+", help="Question call_ids to ignore (e.g. already replied in follow-up queue)")
     p_watch.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
     p_watch.set_defaults(func=cmd_watch)
+
+    p_rev = sub.add_parser("review", help="Dispatch a risk-triggered read-only Codex independent review of an Agy session or proposal")
+    p_rev.add_argument("--project", required=True, help="Target project directory")
+    p_rev.add_argument("--agy-conversation", help="Optional Agy conversation ID (auto-summarized via drive_agy.py summary)")
+    p_rev.add_argument("--agy-tail", type=int, default=3, help="Trailing Agy turns to include in summary (default: 3)")
+    p_rev.add_argument("-p", "--proposal", help="Proposal/plan text to review")
+    p_rev.add_argument("-f", "--proposal-file", help="Read proposal/plan text from file")
+    p_rev.add_argument("--stdin", action="store_true", help="Read proposal/plan text from stdin")
+    p_rev.add_argument("--focus", help="Specific risk or question Codex should verify")
+    p_rev.add_argument("--files", nargs="+", help="Key files for Codex to inspect first")
+    p_rev.add_argument("--thread", help="Reuse an existing Codex thread instead of spawning a new standalone review session")
+    p_rev.add_argument("--title", help="Title when spawning a new Codex review session")
+    p_rev.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
+    p_rev.add_argument("--launcher", default="@latest", help="Launcher Desktop session when spawning a new review session")
+    p_rev.add_argument("--no-wait", action="store_true", help="Return immediately without waiting for Codex's review")
+    p_rev.add_argument("--timeout", type=int, default=600)
+    p_rev.add_argument("--start-timeout", type=int, default=30)
+    p_rev.add_argument("--auto-open", action="store_true", help="Auto-open codex://threads/<id> on macOS if queue --resume warns")
+    p_rev.add_argument("--poll", type=float, default=1.5)
+    p_rev.add_argument("--no-tools", action="store_true")
+    p_rev.add_argument("--dry-run", action="store_true", help="Print the generated review prompt without sending to Codex")
+    p_rev.add_argument("--workflow-node", help="Optional logical node ID for workflow.json")
+    p_rev.add_argument("--workflow-from", nargs="+", help="Upstream logical node ID(s) in workflow.json")
+    p_rev.add_argument("--workflow-kind", default="session", choices=["plan", "session", "milestone", "ops"])
+    p_rev.add_argument("--workflow-stage")
+    p_rev.add_argument("--workflow-edge", default="flow", choices=["flow", "fork", "merge", "ref", "ops"])
+    p_rev.add_argument("--workflow-edge-label")
+    p_rev.add_argument("--workflow-outcome", choices=["in_progress", "merged", "rework", "parked", "abandoned"])
+    p_rev.add_argument("--workflow-summary")
+    p_rev.set_defaults(func=cmd_review)
 
     args = parser.parse_args()
     args.func(args)

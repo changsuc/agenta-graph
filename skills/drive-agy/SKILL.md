@@ -64,13 +64,18 @@ python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py register-subagent
   --workflow-outcome in_progress
 ```
 
-### 4. List, Read, and Mark Outcome
+### 4. List, Search, Summarize, Read, and Mark Outcome
 ```bash
-# List recent Agy conversations
+# List or search recent Agy conversations by keyword
 python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py list -n 15
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py list -q "Commander" -n 10
+
+# Structured low-token summary (touched files, failed/recent commands, steering history, last N turns)
+# Ideal for Commander handovers, auditing long Agy subagents, or cross-model review by Codex
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py summary "<conversation_id>" -t 4
 
 # Compact incremental readout of an Agy transcript
-python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py read "<conversation_id>" -t 4
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py read "<conversation_id>" --from-step <N> -t 4
 
 # Mark terminal outcome (merged / parked / abandoned) or in_progress
 python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py mark "<conversation_id>" \

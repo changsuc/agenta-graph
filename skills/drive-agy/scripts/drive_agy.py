@@ -251,11 +251,132 @@ def run_agy_print(
     return parsed
 
 
+def parse_agy_transcript(tpath: Path) -> Dict[str, Any]:
+    """Parse an Agy transcript.jsonl into structured turns, touched files, commands, and models."""
+    events: List[Dict[str, Any]] = []
+    with tpath.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                continue
+
+    file_tools = {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content"}
+    cmd_tools = {"run_command", "shell", "shell_command", "exec_command"}
+    exit_re = re.compile(r"Command exited with code (\d+)")
+
+    turns: List[Dict[str, Any]] = []
+    touched_files: List[str] = []
+    touched_seen = set()
+    commands: List[Dict[str, Any]] = []
+    pending_cmds: List[Dict[str, Any]] = []
+    models: List[str] = []
+    first_ts = ""
+    last_ts = ""
+    current: Optional[Dict[str, Any]] = None
+
+    for idx, ev in enumerate(events):
+        ts = str(ev.get("created_at") or ev.get("timestamp") or "")
+        if ts:
+            if not first_ts:
+                first_ts = ts
+            last_ts = ts
+        etype = str(ev.get("type") or "").upper()
+        if etype == "USER_INPUT":
+            current = {
+                "turn": len(turns) + 1,
+                "step": idx,
+                "ts": ts,
+                "user": clean_user_text(str(ev.get("content") or "")),
+                "tools": [],
+                "files": [],
+                "reply": "",
+                "model": "",
+            }
+            turns.append(current)
+        elif etype == "PLANNER_RESPONSE":
+            if current is None:
+                current = {
+                    "turn": len(turns) + 1,
+                    "step": idx,
+                    "ts": ts,
+                    "user": "",
+                    "tools": [],
+                    "files": [],
+                    "reply": "",
+                    "model": "",
+                }
+                turns.append(current)
+            model = str(ev.get("model") or "")
+            if model:
+                current["model"] = model
+                if model not in models:
+                    models.append(model)
+            for tc in ev.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                name = str(tc.get("name") or "")
+                if name:
+                    current["tools"].append(name)
+                raw_args = tc.get("args") if tc.get("args") is not None else tc.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        args_obj = json.loads(raw_args)
+                    except Exception:
+                        args_obj = {}
+                elif isinstance(raw_args, dict):
+                    args_obj = raw_args
+                else:
+                    args_obj = {}
+                if name in file_tools:
+                    fpath = str(args_obj.get("Path") or args_obj.get("TargetFile") or args_obj.get("path") or "").strip()
+                    if fpath:
+                        if fpath not in current["files"]:
+                            current["files"].append(fpath)
+                        if fpath not in touched_seen:
+                            touched_seen.add(fpath)
+                            touched_files.append(fpath)
+                elif name in cmd_tools:
+                    cmdline = str(args_obj.get("CommandLine") or args_obj.get("cmd") or args_obj.get("command") or "").strip()
+                    summary = str(args_obj.get("toolSummary") or "").strip()
+                    entry = {
+                        "turn": current["turn"],
+                        "step": idx,
+                        "summary": summary,
+                        "cmd": re.sub(r"\s+", " ", cmdline)[:180],
+                        "exit_code": None,
+                    }
+                    commands.append(entry)
+                    pending_cmds.append(entry)
+            content = str(ev.get("content") or ev.get("response") or "").strip()
+            if content:
+                current["reply"] = content
+        elif etype == "GENERIC" and pending_cmds:
+            text = str(ev.get("content") or "")
+            m = exit_re.search(text)
+            if m:
+                code = int(m.group(1))
+                pending_cmds.pop(0)["exit_code"] = code
+
+    return {
+        "total_steps": len(events),
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "models": models,
+        "turns": turns,
+        "touched_files": touched_files,
+        "commands": commands,
+    }
+
+
 def cmd_list(args: argparse.Namespace) -> None:
     if not AGY_BRAIN_ROOT.is_dir():
         print("(no Agy brain directory found)")
         return
     titles = load_summary_titles()
+    query = (args.query or "").strip().lower()
     rows: List[Tuple[float, str, int, str]] = []
     for entry in AGY_BRAIN_ROOT.iterdir():
         if not entry.is_dir():
@@ -267,11 +388,14 @@ def cmd_list(args: argparse.Namespace) -> None:
         cid = entry.name
         title = titles.get(cid, ("", ""))[0]
         turns = 0
+        matched = not query or query in cid.lower() or query in title.lower()
         try:
             with tpath.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     if not line.strip():
                         continue
+                    if not matched and query in line.lower():
+                        matched = True
                     try:
                         ev = json.loads(line)
                     except Exception:
@@ -280,13 +404,93 @@ def cmd_list(args: argparse.Namespace) -> None:
                         turns += 1
                         if not title:
                             title = clean_user_text(str(ev.get("content") or ""))[:90]
+                            if not matched and query in title.lower():
+                                matched = True
         except OSError:
             pass
-        rows.append((mtime, cid, turns, title or "(untitled)"))
+        if matched:
+            rows.append((mtime, cid, turns, title or "(untitled)"))
     rows.sort(key=lambda r: r[0], reverse=True)
+    if not rows:
+        print(f"(no Agy conversations matching '{args.query}')" if query else "(no Agy conversations found)")
+        return
     for mtime, cid, turns, title in rows[: args.limit]:
         ts = dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
         print(f"{cid} | {ts} | turns={turns:<2d} | {title[:100]}")
+
+
+def cmd_summary(args: argparse.Namespace) -> None:
+    cid = args.conversation_id.strip()
+    tpath = transcript_path_for(cid)
+    if not tpath.is_file():
+        sys.exit(f"ERROR: Transcript not found: {tpath}")
+    info = parse_agy_transcript(tpath)
+    titles = load_summary_titles()
+    title = titles.get(cid, ("", ""))[0] or (info["turns"][0]["user"][:90] if info["turns"] else "(untitled)")
+
+    print(f"# Agy Session Summary: {title}")
+    print(f"Conversation ID: {cid}")
+    print(f"Transcript: {tpath}")
+    print(
+        f"Steps: {info['total_steps']} | Turns: {len(info['turns'])} | "
+        f"Models: {', '.join(info['models']) or '-'} | "
+        f"Span: {info['first_ts'] or '?'} -> {info['last_ts'] or '?'}"
+    )
+
+    print(f"\n## Touched Files ({len(info['touched_files'])})")
+    if info["touched_files"]:
+        for fp in info["touched_files"]:
+            print(f"- {fp}")
+    else:
+        print("(none)")
+
+    failed_cmds = [c for c in info["commands"] if c["exit_code"] not in (None, 0)]
+    recent_cmds = info["commands"][-8:]
+    print(f"\n## Commands (total={len(info['commands'])}, failed={len(failed_cmds)})")
+    if failed_cmds:
+        print("Failed:")
+        for c in failed_cmds[-8:]:
+            label = f" ({c['summary']})" if c["summary"] else ""
+            print(f"- [T{c['turn']} exit={c['exit_code']}]{label}: {c['cmd']}")
+    if recent_cmds:
+        print("Recent:")
+        for c in recent_cmds:
+            code = f"exit={c['exit_code']}" if c["exit_code"] is not None else "exit=?"
+            label = f" ({c['summary']})" if c["summary"] else ""
+            print(f"- [T{c['turn']} {code}]{label}: {c['cmd']}")
+    elif not failed_cmds:
+        print("(none)")
+
+    print(f"\n## Complete User Steering History ({len(info['turns'])} turns)")
+    for t in info["turns"]:
+        print(f"- T{t['turn']:02d}: {t['user'][:200] or '(empty)'}")
+
+    tail_n = max(1, args.tail) if args.tail > 0 else len(info["turns"])
+    earlier = info["turns"][:-tail_n] if len(info["turns"]) > tail_n else []
+    tail_turns = info["turns"][-tail_n:] if info["turns"] else []
+
+    if earlier:
+        print(f"\n## Intermediate Assistant Timeline (T1..T{earlier[-1]['turn']})")
+        for t in earlier:
+            first_line = next((ln.strip() for ln in t["reply"].splitlines() if ln.strip()), "(no text reply)")
+            tools_part = f"tools={len(t['tools'])}" if t["tools"] else "tools=0"
+            files_part = f", files={len(t['files'])}" if t["files"] else ""
+            print(f"- T{t['turn']:02d} [{tools_part}{files_part}]: {first_line[:180]}")
+
+    print(f"\n## Last {len(tail_turns)} Turn(s) in Full")
+    for t in tail_turns:
+        print(f"\n[Turn {t['turn']} | step={t['step']} | model={t['model'] or '-'}]")
+        if t["user"]:
+            print(f"USER: {t['user'][:500]}")
+        if t["tools"]:
+            print(f"TOOLS ({len(t['tools'])}): {', '.join(t['tools'][:12])}" + (" ..." if len(t["tools"]) > 12 else ""))
+        if t["reply"]:
+            reply = t["reply"]
+            if args.max_chars > 0 and len(reply) > args.max_chars:
+                reply = reply[: args.max_chars] + f"\n... (truncated, total {len(t['reply'])} chars)"
+            print(f"ASSISTANT:\n{reply}")
+
+    print(f"\n--- [Cursor: total_steps={info['total_steps']} | Next incremental cmd: --from-step {info['total_steps']}] ---")
 
 
 def cmd_new(args: argparse.Namespace) -> None:
@@ -498,8 +702,15 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_list = sub.add_parser("list", help="List recent Agy conversations")
+    p_list.add_argument("-q", "--query", help="Filter by keyword in title, ID, or transcript")
     p_list.add_argument("-n", "--limit", type=int, default=15)
     p_list.set_defaults(func=cmd_list)
+
+    p_sum = sub.add_parser("summary", help="Structured low-token summary (files, failed cmds, steering history, tail turns)")
+    p_sum.add_argument("conversation_id")
+    p_sum.add_argument("-t", "--tail", type=int, default=4, help="Number of trailing turns to show in full (default: 4)")
+    p_sum.add_argument("--max-chars", type=int, default=2500, help="Max chars per assistant reply in tail (0 for unlimited)")
+    p_sum.set_defaults(func=cmd_summary)
 
     p_new = sub.add_parser("new", help="Start a brand-new standalone Agy CLI session")
     p_new.add_argument("--project", required=True)
