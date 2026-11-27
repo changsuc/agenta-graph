@@ -1,0 +1,85 @@
+---
+name: drive-agy
+description: >-
+  Launch, steer, inspect, and track Agy (Gemini) worker sessions alongside Codex
+  sessions on the project's Workflow Map. Supports spawning standalone resumable
+  Agy CLI sessions (`agy -p ... --output-format json` / `agy --resume`),
+  registering native `invoke_subagent` conversations onto `.agy-codex/workflow.json`
+  with `agent: "agy"`, and reading Agy transcripts incrementally. Use when the
+  user wants Agy to delegate work to another Agy (Gemini) session rather than
+  only Codex, or map Agy conversations directly onto Workflow Map.
+---
+
+# Drive Agy / Gemini Sessions (`drive-agy`)
+
+Let the Agy Commander dispatch work to **other Agy (Gemini) sessions** — not only Codex — and surface every Agy worker natively in the VS Code `Workflow Map` (rendered with a cyan `✦ Agy` badge, star lane dot, real active duration, phase timeline, and `agy --resume` / `Send prompt` support).
+
+## Choosing the Right Execution Mode
+
+| Mode | Mechanism | Best For |
+| :--- | :--- | :--- |
+| **1. Standalone Agy Session (`drive_agy.py new/send`)** | `agy -p ... --output-format json` & `agy --resume <id>` | Independent persistent Gemini sessions that survive parent closure, can be resumed anytime in terminal (`agy --resume <id>`) or sent follow-up prompts directly from VS Code. |
+| **2. Native Agy Subagent (`invoke_subagent`)** | Built-in `invoke_subagent(TypeName="self"\|"research", Workspace="inherit"\|"share"\|"branch")` + `drive_agy.py register-subagent` | Fast parallel fan-out with built-in git worktree/branch isolation (`share`/`branch`) and automatic reactive wakeup when finished. |
+| **3. Codex Session (`drive-codex`)** | `codex queue --resume` | Codex Desktop visibility, Codex-specific coding/patch execution, or independent cross-model auditing against Gemini. |
+
+## Core Commands (`drive_agy.py`)
+
+Always invoke `~/.gemini/config/skills/drive-agy/scripts/drive_agy.py` via `run_command`.
+
+### 1. Start a Standalone Agy (Gemini) Session & Register on Workflow Map
+```bash
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
+  --project "/path/to/project" \
+  --title "s3-2 Gemini 架构调研与原型验证" \
+  --workflow-node "s3-2" \
+  --workflow-from "m-iter14" \
+  --workflow-stage "S3" \
+  --workflow-edge fork \
+  --workflow-outcome in_progress \
+  --effort medium \
+  --mode accept-edits \
+  -p "<self-contained task prompt>"
+```
+- Returns `NEW_CONVERSATION_ID`, `TRANSCRIPT_PATH`, `DURATION_SECONDS`, `RESUME_CMD`, and the session's response.
+- Automatically writes `agent: "agy"` to `<project>/.agy-codex/workflow.json`, appends to `.agy-codex/graph.jsonl`, and links the node to the active main Commander.
+
+### 2. Send a Follow-Up Prompt to an Existing Agy Session
+```bash
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py send "<conversation_id>" \
+  --project "/path/to/project" \
+  -m "<follow-up instruction>"
+```
+
+### 3. Register a Native `invoke_subagent` Session onto Workflow Map
+After calling `invoke_subagent(TypeName="self", Role=..., Prompt=..., Workspace="share")` and receiving its `conversationId`:
+```bash
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py register-subagent \
+  --project "/path/to/project" \
+  --conversation-id "<subagent_conversation_id>" \
+  --title "s3-3 并行代码审计子会话" \
+  --workflow-node "s3-3" \
+  --workflow-from "m-iter14" \
+  --workflow-stage "S3" \
+  --workflow-edge fork \
+  --workflow-outcome in_progress
+```
+
+### 4. List, Read, and Mark Outcome
+```bash
+# List recent Agy conversations
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py list -n 15
+
+# Compact incremental readout of an Agy transcript
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py read "<conversation_id>" -t 4
+
+# Mark terminal outcome (merged / parked / abandoned) or in_progress
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py mark "<conversation_id>" \
+  --project "/path/to/project" \
+  --event merge --status merged \
+  -s "<1-sentence verified conclusion>"
+```
+
+## Operational Guardrails
+- Keep standalone prompts self-contained with explicit acceptance criteria and stop conditions (`--mode accept-edits` for normal repo work, `--mode plan` for read-only research/audits).
+- For long-running `drive_agy.py new/send` runs, let the command background naturally and wait for completion rather than polling.
+- Never omit `mark` / `workflow_graph.py update` when a subagent or standalone Agy session concludes, so `Workflow Map` accurately reflects `merged`, `parked`, or `abandoned`.

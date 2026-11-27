@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, relative, resolve } from "node:path";
 import * as vscode from "vscode";
-import { queuePrompt, resumeCommand, threadDeepLink } from "./codex";
+import { agyResumeCommand, queuePrompt, resumeCommand, sendAgyPrompt, threadDeepLink } from "./codex";
 import { appendDisposition, GraphLoader } from "./loader";
 import { layoutProject, sessionForView } from "./layout";
 import { GraphData, isDisposition, mainThread, Project, Session, Status } from "./model";
@@ -655,21 +655,38 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (message.type === "copyThread") {
         await vscode.env.clipboard.writeText(session.id);
-      } else if (message.type === "copyResume" && session.codexThread) {
+      } else if (message.type === "copyResume" && (session.codexThread || session.agent === "agy")) {
         try {
-          await vscode.env.clipboard.writeText(resumeCommand(session.id));
+          const cmd = session.agent === "agy" ? agyResumeCommand(session.id) : resumeCommand(session.id);
+          await vscode.env.clipboard.writeText(cmd);
           post({ type: "copiedResume", root: project.root, threadId: session.id });
         } catch {
-          void vscode.window.showErrorMessage("Could not copy the Codex resume command.");
+          void vscode.window.showErrorMessage("Could not copy the resume command.");
         }
-      } else if (message.type === "sendPrompt" && session.codexThread) {
+      } else if (message.type === "sendPrompt" && (session.codexThread || session.agent === "agy")) {
+        const isAgy = session.agent === "agy";
         const prompt = await vscode.window.showInputBox({
           title: "Send prompt to " + session.title,
-          prompt: "Queue a prompt for this Codex session",
+          prompt: isAgy ? "Send a follow-up prompt to this Agy (Gemini) session" : "Queue a prompt for this Codex session",
           ignoreFocusOut: true,
           validateInput: value => value.trim() ? undefined : "Enter a prompt.",
         });
         if (!prompt?.trim()) return;
+        if (isAgy) {
+          void vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: "Running Agy session: " + session.title },
+            async () => {
+              try {
+                await sendAgyPrompt(project.root, session.id, prompt);
+                void vscode.window.showInformationMessage("Agy session completed: " + session.title + ".");
+                await refresh(true);
+              } catch (error) {
+                void vscode.window.showErrorMessage("Could not send prompt to Agy session. " + (error instanceof Error ? error.message : String(error)));
+              }
+            },
+          );
+          return;
+        }
         try {
           const { warning } = await queuePrompt(project.root, session.id, prompt);
           if (warning) {

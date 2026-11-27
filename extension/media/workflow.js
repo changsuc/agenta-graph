@@ -18,7 +18,9 @@ function drawNode(svg, row) {
   const { x, y } = row;
   const terminal = row.kind !== "merge" && row.kind !== "plan" &&
     (row.outcome === "abandoned" || row.outcome === "parked") ? row.outcome : undefined;
-  const node = svg("g", { class: "workflow-dot kind-" + row.kind + (row.archived ? " archived" : "")
+  const node = svg("g", { class: "workflow-dot kind-" + row.kind
+    + (row.agent === "agy" ? " agent-agy" : "")
+    + (row.archived ? " archived" : "")
     + (terminal ? " outcome-" + terminal : "") });
   applyBranchColor(node, row);
   if (row.revisit) {
@@ -45,6 +47,14 @@ function drawNode(svg, row) {
     node.append(svg("path", { d: "M " + row.x + " " + (row.y - 7) + " l 7 7 -7 7 -7 -7 Z", class: "workflow-core" }));
   } else if (row.kind === "milestone") {
     node.append(svg("rect", { x: row.x - 5, y: row.y - 5, width: 10, height: 10, rx: 1, class: "workflow-core" }));
+  } else if (row.kind === "session" && row.agent === "agy") {
+    node.append(svg("path", {
+      d: "M " + x + " " + (y - 6.5) + " L " + (x + 1.9) + " " + (y - 1.9)
+        + " L " + (x + 6.5) + " " + y + " L " + (x + 1.9) + " " + (y + 1.9)
+        + " L " + x + " " + (y + 6.5) + " L " + (x - 1.9) + " " + (y + 1.9)
+        + " L " + (x - 6.5) + " " + y + " L " + (x - 1.9) + " " + (y - 1.9) + " Z",
+      class: "workflow-core agy-star-node",
+    }));
   } else {
     node.append(svg("circle", { cx: row.x, cy: row.y, r: row.kind === "plan" ? 4 : 5, class: "workflow-core" }));
     if (row.kind === "plan") node.append(svg("circle", { cx: row.x, cy: row.y, r: 8, class: "workflow-ring" }));
@@ -55,7 +65,8 @@ function drawNode(svg, row) {
       : row.kind === "plan" ? "总方案 / 规划节点（Plan）"
         : row.kind === "merge" ? "逻辑合并 / 决策节点（Merge）"
           : row.kind === "milestone" ? "里程碑 / 封板节点（Milestone）"
-            : "研发执行节点（Session）";
+            : row.agent === "agy" ? "Agy (Gemini) 执行会话（Session）"
+              : "Codex 执行节点（Session）";
   node.append(tip);
   return node;
 }
@@ -195,7 +206,7 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
 
   const rows = element("div", "rows workflow-rows");
   for (const node of layout.rows) {
-    const row = element("div", "row workflow-row kind-" + node.kind);
+    const row = element("div", "row workflow-row kind-" + node.kind + (node.agent === "agy" ? " agent-agy" : ""));
     row.dataset.nodeId = node.id;
     row.dataset.lane = node.lane;
     row.style.height = layout.rowHeight + "px";
@@ -208,6 +219,11 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
     const updated = node.updatedAt ? timeLabel(node.updatedAt) : undefined;
     title.title = updated?.title ? node.title + "\n" + updated.title : node.title;
     if (stage) control.append(element("span", "badge workflow-stage", stage));
+    if (node.agent === "agy") {
+      const agentBadge = element("span", "badge agent-badge agent-agy", "✦ Agy");
+      agentBadge.title = "由 Agy (Gemini) 会话执行";
+      control.append(agentBadge);
+    }
     if (node.sessionId && options.unread?.has(project.root + "\0" + node.sessionId)) {
       control.append(createUnreadDot(element));
     }

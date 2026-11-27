@@ -3,8 +3,8 @@ import { mkdir, open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { Disposition, GraphData, LedgerEvent, LedgerKind, Milestone, Outcome, Phase, Project, Session, displayTitle, dispositionEvents, ledgerKinds, mainThread, timestamp, truncateText } from "./model";
-import { json, readRollout, string, summarize, Telemetry, userInstruction } from "./telemetry";
+import { Disposition, GraphData, LedgerEvent, LedgerKind, Milestone, Outcome, Phase, Project, Session, SessionAgent, displayTitle, dispositionEvents, ledgerKinds, mainThread, timestamp, truncateText } from "./model";
+import { json, readAgyTranscript, readRollout, string, summarize, Telemetry, userInstruction } from "./telemetry";
 import { readTodos } from "./todo";
 import { bindWorkflow, enrichCommanders, inferWorkflow, readWorkflow } from "./workflow";
 
@@ -50,6 +50,7 @@ interface Group {
   project: Project;
   events: Map<string, LedgerEvent[]>;
   ids: Set<string>;
+  agyMeta: Map<string, { title?: string }>;
 }
 
 const exec = promisify(execFile);
@@ -123,16 +124,33 @@ function ledgerOutcome(events: readonly LedgerEvent[]): Outcome | undefined {
   return undefined;
 }
 
-function buildSession(id: string, events: LedgerEvent[], row: StateThread | undefined, threadName: string | undefined): Session {
+function isAgyEvent(event: LedgerEvent): boolean {
+  return event.agent === "agy"
+    || (typeof event.rollout_path === "string" && /transcript\.jsonl$/i.test(event.rollout_path));
+}
+
+function buildSession(
+  id: string,
+  events: LedgerEvent[],
+  row: StateThread | undefined,
+  threadName: string | undefined,
+  agyInfo: { title?: string } | undefined,
+  agyBrainRoot: string,
+): Session {
   const fallback = truncateText(displayTitle(row?.title ?? ""), 90);
   const archivedAt = timestamp(row?.archived_at);
+  const isAgy = !row && (Boolean(agyInfo) || events.some(isAgyEvent));
+  const agent: SessionAgent | undefined = isAgy ? "agy" : undefined;
   const session: Session = {
     id,
+    ...(agent ? { agent } : {}),
     parentId: string(row?.parent_thread_id),
-    title: id === mainThread ? mainThread : displayTitle(threadName ?? "") || fallback || string(row?.agent_nickname) || id,
+    title: id === mainThread
+      ? mainThread
+      : displayTitle(threadName ?? "") || fallback || displayTitle(agyInfo?.title ?? "") || string(row?.agent_nickname) || id,
     gitBranch: string(row?.git_branch),
     gitHead: string(row?.git_sha),
-    rolloutPath: string(row?.rollout_path),
+    rolloutPath: string(row?.rollout_path) ?? (isAgy ? join(agyBrainRoot, id, ".system_generated", "logs", "transcript.jsonl") : undefined),
     archived: row?.archived == null ? undefined : row.archived === true || row.archived === 1,
     archivedAt: Number.isFinite(archivedAt) ? archivedAt : undefined,
     status: "idle",
@@ -147,6 +165,9 @@ function buildSession(id: string, events: LedgerEvent[], row: StateThread | unde
     const title = string(event.title);
     if (title) {
       session.title = displayTitle(title) || session.title;
+    }
+    if (event.agent === "agy") {
+      session.agent = "agy";
     }
     session.branch = string(event.branch) ?? session.branch;
     session.parentId = string(event.parent_id) ?? session.parentId;
@@ -189,7 +210,7 @@ function ledgerPhases(events: LedgerEvent[]): Phase[] {
 }
 
 function completeSession(session: Session, events: LedgerEvent[], row?: StateThread, telemetry?: Telemetry): void {
-  session.codexThread = session.id !== mainThread && Boolean(row || telemetry);
+  session.codexThread = session.id !== mainThread && session.agent !== "agy" && Boolean(row || telemetry);
   session.status = telemetry?.phases.at(-1)?.status ?? "idle";
   session.outcome = ledgerOutcome(events);
   session.phases = telemetry?.phases.length ? telemetry.phases : ledgerPhases(events);
@@ -231,6 +252,7 @@ export class GraphLoader {
     private readonly script: string,
     private readonly codexHome = process.env.CODEX_HOME || join(homedir(), ".codex"),
     private readonly environment = process.env,
+    private readonly agyBrainRoot = join(homedir(), ".gemini", "antigravity-cli", "brain"),
   ) {}
 
   private async catalog(warnings: string[]): Promise<Catalog> {
@@ -262,11 +284,12 @@ export class GraphLoader {
       if (!info.isFile()) {
         return undefined;
       }
-      const key = path + "\0" + cwd;
+      const key = path + "\0" + cwd + "\0" + (session.agent ?? "codex");
       const stamp = [info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
       entry = this.rollouts.get(key);
       if (entry?.stamp !== stamp) {
-        entry = { stamp, data: readRollout(path, cwd) };
+        const reader = session.agent === "agy" || /transcript\.jsonl$/i.test(path) ? readAgyTranscript : readRollout;
+        entry = { stamp, data: reader(path, cwd) };
         this.rollouts.set(key, entry);
       }
       try {
@@ -331,7 +354,17 @@ export class GraphLoader {
       const rawProjectName = [...events.values()].flat().map(event => string(event.project)).find(Boolean);
       const projectName = rawProjectName && !rawProjectName.includes("/") && !rawProjectName.includes("\\") ? rawProjectName : undefined;
       const label = projectName ?? string(named.find(project => resolve(project.path) === root)?.name) ?? (basename(root) || root);
-      groups.set(root, { project: { root, label, writable: workspace.includes(root), sessions: [], workflow, todos }, events, ids: new Set(events.keys()) });
+      const agyMeta = new Map<string, { title?: string }>();
+      const ids = new Set(events.keys());
+      for (const node of workflow?.nodes ?? []) {
+        if (node.agent === "agy" && node.sessionId) {
+          ids.add(node.sessionId);
+          if (!agyMeta.has(node.sessionId)) {
+            agyMeta.set(node.sessionId, { title: node.title });
+          }
+        }
+      }
+      groups.set(root, { project: { root, label, writable: workspace.includes(root), sessions: [], workflow, todos }, events, ids, agyMeta });
     }));
 
     const explicitRoots = new Map<string, string>();
@@ -360,7 +393,7 @@ export class GraphLoader {
       for (const id of group.ids) {
         const row = rows.get(id);
         const events = group.events.get(id) ?? [];
-        const session = buildSession(id, events, row, threadNames.get(id));
+        const session = buildSession(id, events, row, threadNames.get(id), group.agyMeta.get(id), this.agyBrainRoot);
         group.project.sessions.push(session);
         jobs.push({ group, session, events, row });
       }
@@ -377,7 +410,10 @@ export class GraphLoader {
     const projects = [...groups.values()].map(group => group.project)
       .filter(project => project.writable || project.sessions.length || project.workflow || project.todos?.length);
     for (const project of projects) {
-      project.workflow = await enrichCommanders(bindWorkflow(project.workflow ?? inferWorkflow(project.sessions), project.sessions));
+      project.workflow = await enrichCommanders(
+        bindWorkflow(project.workflow ?? inferWorkflow(project.sessions), project.sessions),
+        this.agyBrainRoot,
+      );
     }
     return { projects, warnings: [...new Set(warnings)].sort() };
   }

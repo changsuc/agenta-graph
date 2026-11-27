@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 NODE_KINDS = ("plan", "session", "merge", "milestone", "ops")
 EDGE_KINDS = ("flow", "fork", "merge", "ref", "ops")
+NODE_AGENTS = ("codex", "agy")
 OUTCOMES = ("in_progress", "merged", "rework", "parked", "abandoned")
 TODO_STATUSES = ("todo", "doing", "blocked", "done")
 TODO_PRIORITIES = ("P0", "P1", "P2")
@@ -206,6 +207,9 @@ def validate_data(data: Dict[str, Any]) -> Tuple[bool, List[str]]:
             errors.append(f"node '{nid}' has invalid kind '{kind}' (expected one of {NODE_KINDS})")
         if not n.get("title"):
             errors.append(f"node '{nid}' missing title")
+        agent = n.get("agent")
+        if agent is not None and agent not in NODE_AGENTS:
+            errors.append(f"node '{nid}' has invalid agent '{agent}' (expected one of {NODE_AGENTS})")
 
     adj: Dict[str, List[str]] = defaultdict(list)
     indeg: Dict[str, int] = {nid: 0 for nid in node_ids}
@@ -511,6 +515,7 @@ def cmd_add_node(args: argparse.Namespace) -> None:
         "id": node_id,
         "kind": args.kind,
         "title": args.title,
+        "agent": args.agent,
         "stage": args.stage,
         "session_id": args.session_id,
         "phases": parse_phases(args.phases),
@@ -611,6 +616,8 @@ def sync_outcome_to_graph_ledger(project_dir: str, node: Dict[str, Any], outcome
     # Avoid duplicate append when called right after `drive_codex.py mark`
     if last_event == ev and last_status == st:
         return None
+    if not rollout_path and node.get("agent") == "agy":
+        rollout_path = str(Path.home() / ".gemini" / "antigravity-cli" / "brain" / session_id / ".system_generated" / "logs" / "transcript.jsonl")
     ledger.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "ts": now_iso(),
@@ -619,6 +626,7 @@ def sync_outcome_to_graph_ledger(project_dir: str, node: Dict[str, Any], outcome
         "git_head": "",
         "event": ev,
         "thread_id": session_id,
+        "agent": node.get("agent") or "codex",
         "parent_id": "agy-main",
         "branch": session_id[:8],
         "title": (node.get("title") or "")[:80],
@@ -636,7 +644,7 @@ def cmd_update(args: argparse.Namespace) -> None:
     node = find_node(data, args.id)
     if not node:
         sys.exit(f"ERROR: Node not found: {args.id}")
-    for field in ("title", "kind", "stage", "summary", "outcome", "status", "session_id"):
+    for field in ("title", "kind", "agent", "stage", "summary", "outcome", "status", "session_id"):
         val = getattr(args, field, None)
         if val is not None:
             node[field] = val
@@ -663,9 +671,10 @@ def cmd_show(args: argparse.Namespace) -> None:
     print("\nNodes:")
     for n in data["nodes"]:
         sid = f" session={n['session_id'][:8]}" if n.get("session_id") else ""
+        agent = f"[{n['agent']}] " if n.get("agent") else ""
         stage = f"[{n['stage']}] " if n.get("stage") else ""
         summary = f" — {n['summary']}" if n.get("summary") else ""
-        print(f"  - {n['id']} ({n['kind']}): {stage}{n['title']}{sid}{summary}")
+        print(f"  - {n['id']} ({n['kind']}): {agent}{stage}{n['title']}{sid}{summary}")
     print("\nEdges:")
     for e in data["edges"]:
         lbl = f" ({e['label']})" if e.get("label") else ""
@@ -900,6 +909,7 @@ def main() -> None:
     p_add.add_argument("--project", required=True)
     p_add.add_argument("--id", help="Stable node ID (auto-derived if omitted)")
     p_add.add_argument("--kind", default="session", choices=NODE_KINDS)
+    p_add.add_argument("--agent", choices=NODE_AGENTS, help="Executor agent type (codex or agy)")
     p_add.add_argument("--title", required=True)
     p_add.add_argument("--stage")
     p_add.add_argument("--session-id")
@@ -937,6 +947,7 @@ def main() -> None:
     p_upd.add_argument("--id", required=True, help="Node ID or bound session ID")
     p_upd.add_argument("--title")
     p_upd.add_argument("--kind", choices=NODE_KINDS)
+    p_upd.add_argument("--agent", choices=NODE_AGENTS, help="Executor agent type (codex or agy)")
     p_upd.add_argument("--stage")
     p_upd.add_argument("--summary")
     p_upd.add_argument("--outcome", choices=OUTCOMES, help="Branch outcome/disposition (e.g. abandoned=dead-end X, parked=paused)")

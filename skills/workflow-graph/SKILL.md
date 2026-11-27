@@ -73,6 +73,7 @@ python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py add-nod
   --project "/path/to/project" \
   --id "s2-1-prototype" \
   --kind session \
+  --agent codex \
   --stage "S2" \
   --title "s2-1-多精度分叉架构原型" \
   --session-id "01a1fbd1-1571-77d1-9acb-178c3216663f" \
@@ -82,6 +83,7 @@ python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py add-nod
   --edge-kind fork \
   --edge-label "原型验证"
 ```
+- Pass `--agent agy` (with `--session-id <agy_conversation_id>`) to bind an Agy (Gemini) standalone session or `invoke_subagent` conversation directly onto `Workflow Map` (rendered with `✦ Agy` badge, star lane dot, real duration/phases from `transcript.jsonl`, and `agy --resume` / `Send prompt` actions).
 
 ### 3. Record a Logical Merge / Decision Node
 Use this when multiple parallel sessions converge into a decision or synthesis before the next stage forks:

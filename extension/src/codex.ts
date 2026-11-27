@@ -47,3 +47,49 @@ export async function queuePrompt(root: string, threadId: string, prompt: string
     throw new Error(detail || "Codex CLI exited with " + (code ?? "an unknown error") + ".");
   }
 }
+
+const defaultAgyPaths = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
+
+export async function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  const onPath = (name: string) => (env.PATH ?? "").split(delimiter).filter(Boolean).map(directory => resolve(directory, name));
+  const override = env.AGY_BIN?.trim();
+  const overrides = override ? (/[/\\]/.test(override) ? [resolve(override)] : onPath(override)) : [];
+  const candidates = [...overrides, ...onPath(process.platform === "win32" ? "agy.exe" : "agy"), ...defaultAgyPaths];
+  for (const file of new Set(candidates)) {
+    try {
+      if (!(await stat(file)).isFile()) continue;
+      await access(file, constants.X_OK);
+      return file;
+    } catch {
+      // Continue checking remaining candidates.
+    }
+  }
+  return undefined;
+}
+
+export function agyResumeCommand(conversationId: string): string {
+  const argument = /^[\w-]+$/.test(conversationId) ? conversationId : "'" + conversationId.replaceAll("'", "'\\''") + "'";
+  return "agy --resume " + argument;
+}
+
+export async function sendAgyPrompt(root: string, conversationId: string, prompt: string): Promise<{ response?: string }> {
+  const executable = await resolveAgyBinary();
+  if (!executable) throw new Error("Antigravity CLI (agy) was not found. Set AGY_BIN or add agy to PATH.");
+  try {
+    const { stdout } = await run(
+      executable,
+      ["--resume", conversationId, "-p", prompt, "--output-format", "json"],
+      { cwd: root, timeout: 300_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+    try {
+      const parsed = JSON.parse(stdout) as { response?: string };
+      return { response: typeof parsed.response === "string" ? parsed.response.trim() : undefined };
+    } catch {
+      return { response: stdout.trim() || undefined };
+    }
+  } catch (error) {
+    const { stderr, code } = error as { stderr?: string; code?: number | string };
+    const detail = stderr?.trim().replaceAll(prompt, "[prompt]").slice(0, 500);
+    throw new Error(detail || "Agy CLI exited with " + (code ?? "an unknown error") + ".");
+  }
+}

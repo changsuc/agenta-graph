@@ -4,11 +4,11 @@ const { mkdtemp, mkdir, writeFile, readFile, appendFile, readdir, rm } = require
 const { tmpdir } = require("node:os");
 const { delimiter, dirname, join, resolve } = require("node:path");
 const { test } = require("node:test");
-const { resolveCodexBinary, resumeCommand } = require("../out/codex");
+const { resolveCodexBinary, resumeCommand, agyResumeCommand } = require("../out/codex");
 const { GraphLoader, appendDisposition, ledgerPath } = require("../out/loader");
 const { layoutProject } = require("../out/layout");
 const { displayTitle, firstSentence } = require("../out/model");
-const { readRollout } = require("../out/telemetry");
+const { readAgyTranscript, readRollout } = require("../out/telemetry");
 const { bindWorkflow, enrichCommanders, findWorkflowNodeLine, inferWorkflow, layoutWorkflow, readWorkflow, resolveGraphFocus } = require("../out/workflow");
 const { deliverExternalNotification, detectSessionTransitions, readNotifyConfig, sessionStatuses, setNotifyEnabled, unreadKey } = require("../out/notify");
 const { closeManagedProject, normalizeManagedProjects, openManagedProject, resolveActiveRoots } = require("../out/projects");
@@ -1362,4 +1362,108 @@ test("reads real Codex sessions for the specified workspace", {
   t.diagnostic(root + ": " + sessions.length + " sessions, " + graph.rows.length + " collapsed nodes, "
     + phases.length + " phases, " + project.workflow.nodes.length + " workflow nodes (" + project.workflow.source + "), "
     + result.warnings.length + " warnings");
+});
+
+test("reads Agy transcripts natively, binds Agy workflow nodes, and counts uppercase Commander USER_INPUT turns", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-codex-agy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, "workspace");
+  const codexHome = join(dir, "codex-home");
+  const agyBrain = join(dir, "agy-brain");
+  const agyConv = "11111111-2222-3333-4444-555555555555";
+  const cmdConv = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+  await mkdir(join(root, ".agy-codex"), { recursive: true });
+  await mkdir(codexHome, { recursive: true });
+  await mkdir(join(agyBrain, agyConv, ".system_generated", "logs"), { recursive: true });
+  await mkdir(join(agyBrain, cmdConv, ".system_generated", "logs"), { recursive: true });
+
+  const agyTranscript = join(agyBrain, agyConv, ".system_generated", "logs", "transcript.jsonl");
+  await writeFile(agyTranscript, jsonl([
+    {
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-11-27T03:00:00Z",
+      content: "<USER_REQUEST>\nImplement native Agy workflow node support.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>",
+    },
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-11-27T03:00:05Z",
+      model: "gemini-4-neon-medium",
+      tool_calls: [
+        { name: "edit_file", args: { Path: join(root, "src/workflow.ts") } },
+        { name: "run_command", args: { CommandLine: "npm test" } },
+      ],
+    },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-11-27T03:01:00Z",
+      model: "gemini-4-neon-medium",
+      content: "Added Agy transcript reader and wired Workflow Map rendering.",
+    },
+  ]), "utf8");
+
+  await writeFile(join(agyBrain, cmdConv, ".system_generated", "logs", "transcript.jsonl"), jsonl([
+    { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-11-27T02:00:00Z", content: "Turn 1" },
+    { step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-11-27T02:05:00Z", content: "Turn 2" },
+  ]), "utf8");
+
+  await writeFile(join(root, ".agy-codex", "workflow.json"), JSON.stringify({
+    version: 1,
+    project: root,
+    nodes: [
+      {
+        id: "agy-node-1",
+        kind: "session",
+        agent: "agy",
+        title: "Gemini worker task",
+        stage: "S3",
+        session_id: agyConv,
+        outcome: "merged",
+      },
+    ],
+    edges: [],
+    commanders: [
+      {
+        id: "cmd-1",
+        title: "Main Commander",
+        role: "main",
+        status: "active",
+        conversation_id: cmdConv,
+        manages: ["agy-node-1"],
+      },
+    ],
+  }, null, 2), "utf8");
+
+  const telemetry = await readAgyTranscript(agyTranscript, root);
+  assert.equal(telemetry.phases.length, 1);
+  assert.equal(telemetry.firstPrompt, "Implement native Agy workflow node support.");
+  assert.equal(telemetry.phases[0].status, "done");
+  assert.equal(telemetry.phases[0].commandCount, 1);
+  assert.deepEqual(telemetry.files, [join(root, "src/workflow.ts")]);
+  assert.equal(agyResumeCommand(agyConv), "agy --resume " + agyConv);
+
+  const loader = new GraphLoader(script, codexHome, process.env, agyBrain);
+  const data = await loader.load({ workspaceRoots: [root] });
+  const project = data.projects.find(item => item.root === root);
+  assert.ok(project);
+  const agySession = project.sessions.find(item => item.id === agyConv);
+  assert.ok(agySession);
+  assert.equal(agySession.agent, "agy");
+  assert.equal(agySession.codexThread, false);
+  assert.equal(agySession.status, "done");
+  assert.equal(agySession.phases.length, 1);
+
+  const wfNode = project.workflow.nodes.find(node => node.id === "agy-node-1");
+  assert.ok(wfNode);
+  assert.equal(wfNode.agent, "agy");
+  assert.equal(wfNode.status, "done");
+  assert.equal(wfNode.activeMs, 60_000);
+  assert.equal(wfNode.phaseCount, 1);
+  assert.equal(project.workflow.commanders[0].turnCount, 2);
 });

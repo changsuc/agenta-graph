@@ -587,6 +587,7 @@ function workflowContext(selection, node, isOps, hasSession) {
   if (node) {
     const badges = element("div", "detail-status");
     badges.append(element("span", "badge workflow-type", workflowKinds[node.kind]));
+    if (node.agent === "agy") badges.append(element("span", "badge agent-badge agent-agy", "✦ Agy"));
     if (node.stage) badges.append(element("span", "badge", node.stage));
     const range = phaseRangeLabel(node.phases);
     if (range) badges.append(element("span", "badge workflow-phase-range", range));
@@ -799,15 +800,16 @@ function renderDetails() {
     })));
   }
   if (session) {
+    const interactive = Boolean(session.codexThread || session.agent === "agy");
     const navigate = (mode, nodeId) => vscode.postMessage({
       type: "navigateView", root: project.root, threadId: session.id, mode, nodeId,
     });
-    if (workflow && session.codexThread) {
+    if (workflow && interactive) {
       shortcuts.append(button("Open in Session Graph", "secondary", () => navigate("session", workflowNode.id)));
     } else if (!workflow && project.workflowSessionIds.includes(session.id)) {
       shortcuts.append(button("Show in Workflow Map", "secondary", () => navigate("workflow", selected.workflowNodeId)));
     }
-    if (session.codexThread) {
+    if (interactive) {
       shortcuts.append(button("Send prompt", "secondary", () => vscode.postMessage({
         type: "sendPrompt", root: project.root, threadId: session.id, title: session.title,
       })));
@@ -841,12 +843,12 @@ function renderDetails() {
     metadata.append(term, definition);
     return definition;
   }
-  const id = field("Thread ID", session.id, true);
+  const id = field(session.agent === "agy" ? "Conversation ID" : "Thread ID", session.id, true);
   id.append(button("Copy", "plain", event => {
     send("copyThread");
     event.currentTarget.textContent = "Copied";
   }));
-  if (session.codexThread) {
+  if (session.codexThread || session.agent === "agy") {
     const copyResume = button("Copy resume", "plain copy-resume", () => send("copyResume"));
     copyResume.dataset.threadId = session.id;
     id.append(copyResume);

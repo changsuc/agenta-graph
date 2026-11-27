@@ -273,3 +273,131 @@ export async function readRollout(file: string, initialCwd: string): Promise<Tel
     messageCount: (counts.user.find(Boolean) ?? 0) + (counts.assistant.find(Boolean) ?? 0),
   };
 }
+
+function agyUserInstruction(value: string): string | undefined {
+  const req = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(value);
+  const raw = req ? req[1] : value
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, "")
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "");
+  return string(raw.trim());
+}
+
+const agyFileTools = new Set(["write_file", "edit_file", "multi_replace_file_content", "replace_file_content"]);
+
+export async function readAgyTranscript(file: string, initialCwd: string): Promise<Telemetry> {
+  const turns: Turn[] = [];
+  let active: Turn | undefined;
+  let firstPrompt: string | undefined;
+  let userCount = 0;
+  let assistantCount = 0;
+
+  function startTurn(time: number): Turn {
+    if (active && active.status === "running") {
+      active.status = active.reply ? "done" : "aborted";
+    }
+    const turn: Turn = {
+      id: "phase:" + (turns.length + 1),
+      started: true,
+      startedAt: Number.isFinite(time) ? time : 0,
+      updatedAt: Number.isFinite(time) ? time : 0,
+      status: "running",
+      paths: new Set(),
+      recordedCommands: new Set(),
+      commandCalls: new Set(),
+    };
+    turns.push(turn);
+    active = turn;
+    return turn;
+  }
+
+  function touchTurn(time: number): Turn {
+    const turn = active ?? startTurn(time);
+    if (Number.isFinite(time)) {
+      turn.startedAt = turn.startedAt ? Math.min(turn.startedAt, time) : time;
+      turn.updatedAt = Math.max(turn.updatedAt, time);
+    }
+    return turn;
+  }
+
+  const source = createReadStream(file);
+  const lines = createInterface({ input: source, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      const record = json(line);
+      const type = String(record.type ?? "").toUpperCase();
+      const status = String(record.status ?? "").toUpperCase();
+      const time = timestamp(record.created_at ?? record.updated_at ?? record.timestamp);
+
+      if (type === "USER_INPUT") {
+        userCount++;
+        const turn = startTurn(time);
+        const text = string(record.content);
+        const cleaned = text ? agyUserInstruction(text) : undefined;
+        if (cleaned) {
+          firstPrompt ??= cleaned;
+          turn.instruction ??= messageExcerpt(cleaned);
+        }
+      } else if (type === "PLANNER_RESPONSE") {
+        const turn = touchTurn(time);
+        const calls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
+        for (const rawCall of calls) {
+          const call = object(rawCall);
+          const name = string(call.name) ?? "tool";
+          const args = typeof call.args === "string" ? json(call.args)
+            : typeof call.arguments === "string" ? json(call.arguments)
+              : object(call.args ?? call.arguments);
+          const cmd = commandTools.has(name) && commandText(args.CommandLine ?? args.cmd ?? args.command);
+          turn.toolSummary ??= cmd ? firstSentence(cmd) : "Tool call · " + name;
+          if (commandTools.has(name)) {
+            turn.commandCalls.add(string(call.id) ?? String(turn.commandCalls.size));
+          }
+          if (agyFileTools.has(name)) {
+            const p = string(args.Path ?? args.TargetFile ?? args.path);
+            if (p) turn.paths.add(resolve(initialCwd, p));
+          }
+        }
+        const reply = string(record.content) ?? string(record.response);
+        if (reply) {
+          assistantCount++;
+          turn.assistantOpening ??= firstSentence(reply);
+          turn.reply = reply.trim();
+        }
+        if (status === "RUNNING") {
+          turn.status = "running";
+        } else if (status === "ERROR") {
+          turn.status = "aborted";
+        } else if (reply && !calls.length) {
+          turn.status = "done";
+          turn.completedReply = reply.trim();
+        }
+      } else if (type === "GENERIC" || type === "ERROR_MESSAGE") {
+        if (active) touchTurn(time);
+      }
+    }
+  } finally {
+    lines.close();
+    source.destroy();
+  }
+
+  const phases: Phase[] = turns.map(turn => ({
+    id: turn.id,
+    startedAt: turn.startedAt,
+    updatedAt: turn.updatedAt,
+    status: turn.status !== "running" ? turn.status : turn.reply ? "done" : turn === active ? "running" : "aborted",
+    instruction: turn.instruction,
+    assistantOpening: turn.assistantOpening,
+    reply: turn.completedReply ?? turn.reply,
+    toolSummary: turn.toolSummary,
+    files: [...turn.paths].sort(),
+    commandCount: Math.max(turn.recordedCommands.size, turn.commandCalls.size),
+  }));
+  return {
+    phases,
+    firstPrompt,
+    summary: phases.findLast(phase => phase.reply)?.reply,
+    files: [...new Set(phases.flatMap(phase => phase.files))].sort(),
+    messageCount: userCount + assistantCount,
+  };
+}

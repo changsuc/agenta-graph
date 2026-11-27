@@ -22,6 +22,8 @@ export function isDisposition(value: unknown): value is Disposition {
 }
 export type Status = "idle" | PhaseStatus;
 export type PhaseStatus = "running" | "done" | "aborted";
+export const sessionAgents = ["codex", "agy"] as const;
+export type SessionAgent = typeof sessionAgents[number];
 export const outcomes = ["in_progress", "merged", "rework", "parked", "abandoned"] as const;
 export type Outcome = typeof outcomes[number];
 export type MilestoneKind = "audit" | "merge" | "abandon";
@@ -31,6 +33,7 @@ export interface LedgerEvent {
   event: LedgerKind;
   project?: string | null;
   thread_id: string;
+  agent?: string | null;
   parent_id?: string | null;
   branch?: string | null;
   title?: string | null;
@@ -64,6 +67,7 @@ export interface Milestone {
 
 export interface Session {
   id: string;
+  agent?: SessionAgent;
   parentId?: string;
   title: string;
   branch?: string;

@@ -359,6 +359,8 @@ button:disabled { opacity: .6; cursor: default; }
 .workflow-revisit { fill: none; stroke: currentColor; stroke-width: 1.3px; stroke-linecap: round; stroke-linejoin: round; }
 .workflow-dot.selected .workflow-core { stroke: var(--vscode-focusBorder); }
 .workflow-dot.selected { opacity: 1; }
+.workflow-dot.agent-agy .agy-star-node { fill: #38bdf8; stroke: var(--vscode-editor-background); stroke-width: 1px; }
+.agent-badge.agent-agy { color: #38bdf8; border-color: color-mix(in srgb, #38bdf8 55%, var(--border)); }
 .workflow-row.dimmed, .workflow-dot.dimmed { opacity: .28; }
 
 .workflow-row {

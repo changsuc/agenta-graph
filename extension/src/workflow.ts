@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ActiveTiming, displayTitle, firstSentence, mainThread, Outcome, outcomes, phaseTotals, Project, Session, timestamp } from "./model";
+import { ActiveTiming, displayTitle, firstSentence, mainThread, Outcome, outcomes, phaseTotals, Project, Session, SessionAgent, sessionAgents, timestamp } from "./model";
 
 const nodeKinds = ["plan", "session", "merge", "milestone", "ops"] as const;
 const edgeKinds = ["flow", "fork", "merge", "ref", "ops"] as const;
@@ -33,6 +33,7 @@ export interface WorkflowNode extends Partial<ActiveTiming> {
   id: string;
   kind: typeof nodeKinds[number];
   title: string;
+  agent?: SessionAgent;
   stage?: string;
   sessionId?: string;
   phases?: PhaseRange;
@@ -146,8 +147,12 @@ export async function readWorkflow(root: string, warnings: string[]): Promise<Wo
       if (node.outcome !== undefined && !outcome) {
         warnings.push(file + ": ignored invalid outcome for " + id);
       }
+      const agent = sessionAgents.find(value => value === node.agent);
+      if (node.agent !== undefined && !agent) {
+        warnings.push(file + ": ignored invalid agent for " + id);
+      }
       return {
-        id, title: displayTitle(title) || id, kind, stage: nonempty(node.stage),
+        id, title: displayTitle(title) || id, kind, ...(agent ? { agent } : {}), stage: nonempty(node.stage),
         sessionId: nonempty(node.session_id), phases, status: nonempty(node.status), outcome,
         summary: typeof node.summary === "string" && node.summary.trim() ? node.summary : undefined,
       };
@@ -222,7 +227,7 @@ export async function enrichCommanders(
       let turnCount: number | undefined;
       try {
         const text = await readFile(transcript, "utf8");
-        const matches = text.match(/"type"\s*:\s*"user_input"|"role"\s*:\s*"user"/g);
+        const matches = text.match(/"type"\s*:\s*"user_input"|"role"\s*:\s*"user"/gi);
         turnCount = matches ? matches.length : undefined;
       } catch {
         // Ignore read errors; mtime still useful.
@@ -320,7 +325,8 @@ export function bindWorkflow(workflow: Workflow, sessions: Session[]): Workflow 
       const phases = node.phases ? session.phases.slice(node.phases[0] - 1, node.phases[1]) : session.phases;
       const { activeMs, runningSince } = phaseTotals(phases);
       return {
-        ...node, summary: node.summary ?? (workflowSummary(session.summary ?? "") || (session.firstPrompt && firstSentence(session.firstPrompt))),
+        ...node, agent: node.agent ?? session.agent,
+        summary: node.summary ?? (workflowSummary(session.summary ?? "") || (session.firstPrompt && firstSentence(session.firstPrompt))),
         status: session.status, outcome: session.outcome ?? node.outcome,
         archived: session.archived, phaseCount: session.phases.length, updatedAt: session.updatedAt,
         activeMs, runningSince,
