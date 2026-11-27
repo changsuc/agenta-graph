@@ -285,6 +285,21 @@ function agyUserInstruction(value: string): string | undefined {
 
 const agyFileTools = new Set(["write_file", "edit_file", "multi_replace_file_content", "replace_file_content"]);
 
+function agyArgString(value: unknown): string | undefined {
+  const raw = string(value);
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return string(parsed);
+    } catch {
+      // Fall back to raw text.
+    }
+  }
+  return trimmed;
+}
+
 export async function readAgyTranscript(file: string, initialCwd: string): Promise<Telemetry> {
   const turns: Turn[] = [];
   let active: Turn | undefined;
@@ -348,13 +363,13 @@ export async function readAgyTranscript(file: string, initialCwd: string): Promi
           const args = typeof call.args === "string" ? json(call.args)
             : typeof call.arguments === "string" ? json(call.arguments)
               : object(call.args ?? call.arguments);
-          const cmd = commandTools.has(name) && commandText(args.CommandLine ?? args.cmd ?? args.command);
+          const cmd = commandTools.has(name) && agyArgString(commandText(args.CommandLine ?? args.cmd ?? args.command));
           turn.toolSummary ??= cmd ? firstSentence(cmd) : "Tool call · " + name;
           if (commandTools.has(name)) {
             turn.commandCalls.add(string(call.id) ?? String(turn.commandCalls.size));
           }
           if (agyFileTools.has(name)) {
-            const p = string(args.Path ?? args.TargetFile ?? args.path);
+            const p = agyArgString(args.Path ?? args.TargetFile ?? args.path);
             if (p) turn.paths.add(resolve(initialCwd, p));
           }
         }

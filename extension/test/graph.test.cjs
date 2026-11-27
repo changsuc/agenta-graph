@@ -1394,8 +1394,8 @@ test("reads Agy transcripts natively, binds Agy workflow nodes, and counts upper
       created_at: "2026-11-27T03:00:05Z",
       model: "gemini-4-neon-medium",
       tool_calls: [
-        { name: "edit_file", args: { Path: join(root, "src/workflow.ts") } },
-        { name: "run_command", args: { CommandLine: "npm test" } },
+        { name: "edit_file", args: { Path: JSON.stringify(join(root, "src/workflow.ts")) } },
+        { name: "run_command", args: { CommandLine: JSON.stringify("npm test") } },
       ],
     },
     {

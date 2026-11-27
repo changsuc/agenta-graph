@@ -251,6 +251,23 @@ def run_agy_print(
     return parsed
 
 
+def decode_arg_str(value: Any) -> str:
+    """Unwrap JSON-encoded string values emitted in Agy transcript tool_calls[].args."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        s = value.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                decoded = json.loads(s)
+                if isinstance(decoded, str):
+                    return decoded.strip()
+            except Exception:
+                pass
+        return s
+    return str(value).strip()
+
+
 def parse_agy_transcript(tpath: Path) -> Dict[str, Any]:
     """Parse an Agy transcript.jsonl into structured turns, touched files, commands, and models."""
     events: List[Dict[str, Any]] = []
@@ -331,7 +348,7 @@ def parse_agy_transcript(tpath: Path) -> Dict[str, Any]:
                 else:
                     args_obj = {}
                 if name in file_tools:
-                    fpath = str(args_obj.get("Path") or args_obj.get("TargetFile") or args_obj.get("path") or "").strip()
+                    fpath = decode_arg_str(args_obj.get("Path") or args_obj.get("TargetFile") or args_obj.get("path"))
                     if fpath:
                         if fpath not in current["files"]:
                             current["files"].append(fpath)
@@ -339,8 +356,8 @@ def parse_agy_transcript(tpath: Path) -> Dict[str, Any]:
                             touched_seen.add(fpath)
                             touched_files.append(fpath)
                 elif name in cmd_tools:
-                    cmdline = str(args_obj.get("CommandLine") or args_obj.get("cmd") or args_obj.get("command") or "").strip()
-                    summary = str(args_obj.get("toolSummary") or "").strip()
+                    cmdline = decode_arg_str(args_obj.get("CommandLine") or args_obj.get("cmd") or args_obj.get("command"))
+                    summary = decode_arg_str(args_obj.get("toolSummary"))
                     entry = {
                         "turn": current["turn"],
                         "step": idx,
