@@ -1,4 +1,4 @@
-import { agyBadgeInfo, phaseRangeLabel, renderWorkflow, workflowKinds } from "./workflow.js";
+import { phaseRangeLabel, providerBadgeInfo, renderWorkflow, workflowKinds } from "./workflow.js";
 import { createUnreadDot, setNotifyButton } from "./notify.js";
 import { auditPhases, durationLabel as createDurationLabel, elapsedDuration, formatDuration } from "./timing.js";
 
@@ -587,9 +587,11 @@ function workflowContext(selection, node, isOps, hasSession) {
   if (node) {
     const badges = element("div", "detail-status");
     badges.append(element("span", "badge workflow-type", workflowKinds[node.kind]));
-    if (node.agent === "agy") {
-      const info = agyBadgeInfo(node.model);
-      badges.append(element("span", "badge agent-badge agent-agy agent-family-" + info.family, info.label));
+    const provider = providerBadgeInfo(node);
+    if (provider) {
+      const badge = element("span", "badge agent-badge agent-family-" + provider.family, provider.label);
+      badge.title = provider.title;
+      badges.append(badge);
     }
     if (node.stage) badges.append(element("span", "badge", node.stage));
     const range = phaseRangeLabel(node.phases);

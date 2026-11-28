@@ -1,13 +1,25 @@
 export const workflowKinds = { plan: "Plan", session: "Session", merge: "Merge", milestone: "Milestone", ops: "Ops" };
 
-export function agyBadgeInfo(model) {
-  const m = typeof model === "string" ? model.trim() : "";
-  if (/claude[-_ ]*opus/i.test(m)) return { label: "✦ Claude Opus", family: "claude" };
-  if (/claude[-_ ]*sonnet/i.test(m)) return { label: "✦ Claude Sonnet", family: "claude" };
-  if (/claude/i.test(m)) return { label: "✦ Claude", family: "claude" };
-  if (/gemini/i.test(m)) return { label: "✦ Gemini", family: "gemini" };
-  if (/gpt/i.test(m)) return { label: "✦ GPT", family: "gpt" };
-  return { label: "✦ Agy", family: "agy" };
+export function providerBadgeInfo(node) {
+  if (!node) return undefined;
+  const agent = node.agent;
+  const model = typeof node.model === "string" ? node.model.trim() : "";
+  if (agent === "agy") {
+    if (/claude/i.test(model)) {
+      return { label: "C", family: "claude", title: "Claude" + (model ? " (" + model + ")" : "") };
+    }
+    if (/gpt|openai|codex/i.test(model)) {
+      return { label: "O", family: "openai", title: "OpenAI" + (model ? " (" + model + ")" : "") };
+    }
+    if (/gemini/i.test(model)) {
+      return { label: "G", family: "gemini", title: "Gemini" + (model ? " (" + model + ")" : "") };
+    }
+    return { label: "G", family: "gemini", title: "Agy / Gemini" + (model ? " (" + model + ")" : "") };
+  }
+  if (agent === "codex" || node.sessionId) {
+    return { label: "O", family: "openai", title: "OpenAI / Codex" + (model ? " (" + model + ")" : "") };
+  }
+  return undefined;
 }
 
 export function phaseRangeLabel(range) {
@@ -28,9 +40,10 @@ function drawNode(svg, row) {
   const { x, y } = row;
   const terminal = row.kind !== "merge" && row.kind !== "plan" &&
     (row.outcome === "abandoned" || row.outcome === "parked") ? row.outcome : undefined;
-  const agyInfo = row.agent === "agy" ? agyBadgeInfo(row.model) : undefined;
+  const provider = providerBadgeInfo(row);
   const node = svg("g", { class: "workflow-dot kind-" + row.kind
-    + (agyInfo ? " agent-agy agent-family-" + agyInfo.family : "")
+    + (row.agent === "agy" ? " agent-agy" : "")
+    + (provider ? " agent-family-" + provider.family : "")
     + (row.archived ? " archived" : "")
     + (terminal ? " outcome-" + terminal : "") });
   applyBranchColor(node, row);
@@ -76,8 +89,8 @@ function drawNode(svg, row) {
       : row.kind === "plan" ? "总方案 / 规划节点（Plan）"
         : row.kind === "merge" ? "逻辑合并 / 决策节点（Merge）"
           : row.kind === "milestone" ? "里程碑 / 封板节点（Milestone）"
-            : row.agent === "agy" ? (agyInfo.label.replace(/^✦\s*/, "") + " 执行会话（Agy" + (row.model ? " · " + row.model : "") + "）")
-              : "Codex 执行节点（Session）";
+            : provider ? (provider.title + " 执行会话（Session）")
+              : "执行节点（Session）";
   node.append(tip);
   return node;
 }
@@ -230,10 +243,10 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
     const updated = node.updatedAt ? timeLabel(node.updatedAt) : undefined;
     title.title = updated?.title ? node.title + "\n" + updated.title : node.title;
     if (stage) control.append(element("span", "badge workflow-stage", stage));
-    if (node.agent === "agy") {
-      const info = agyBadgeInfo(node.model);
-      const agentBadge = element("span", "badge agent-badge agent-agy agent-family-" + info.family, info.label);
-      agentBadge.title = "由 Agy 会话执行" + (node.model ? "（模型：" + node.model + "）" : "");
+    const provider = providerBadgeInfo(node);
+    if (provider) {
+      const agentBadge = element("span", "badge agent-badge agent-family-" + provider.family, provider.label);
+      agentBadge.title = provider.title;
       control.append(agentBadge);
     }
     if (node.sessionId && options.unread?.has(project.root + "\0" + node.sessionId)) {

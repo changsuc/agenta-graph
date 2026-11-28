@@ -1469,11 +1469,15 @@ test("reads Agy transcripts natively, binds Agy workflow nodes, and counts upper
   assert.equal(wfNode.phaseCount, 1);
   assert.equal(project.workflow.commanders[0].turnCount, 2);
 
-  // Verify Claude vs Gemini model badge classification from workflow.js
-  const { agyBadgeInfo } = await import("../media/workflow.js");
-  assert.deepEqual(agyBadgeInfo("claude-opus-5-5-medium"), { label: "✦ Claude Opus", family: "claude" });
-  assert.deepEqual(agyBadgeInfo("claude-sonnet-5-5-high"), { label: "✦ Claude Sonnet", family: "claude" });
-  assert.deepEqual(agyBadgeInfo("gemini-4-neon-medium"), { label: "✦ Gemini", family: "gemini" });
-  assert.deepEqual(agyBadgeInfo("gpt-oss-120b-medium"), { label: "✦ GPT", family: "gpt" });
-  assert.deepEqual(agyBadgeInfo(undefined), { label: "✦ Agy", family: "agy" });
+  // Verify single-letter provider badges: C (Claude), G (Gemini), O (OpenAI/Codex/GPT)
+  const { providerBadgeInfo } = await import("../media/workflow.js");
+  assert.equal(providerBadgeInfo({ agent: "agy", model: "claude-opus-5-5-medium" }).label, "C");
+  assert.equal(providerBadgeInfo({ agent: "agy", model: "claude-sonnet-5-5-high" }).family, "claude");
+  assert.equal(providerBadgeInfo({ agent: "agy", model: "gemini-4-neon-medium" }).label, "G");
+  assert.equal(providerBadgeInfo({ agent: "agy", model: "gemini-4-neon-medium" }).family, "gemini");
+  assert.equal(providerBadgeInfo({ agent: "agy", model: "gpt-oss-120b-medium" }).label, "O");
+  assert.equal(providerBadgeInfo({ agent: "agy" }).label, "G");
+  assert.equal(providerBadgeInfo({ kind: "session", sessionId: "codex-1" }).label, "O");
+  assert.equal(providerBadgeInfo({ kind: "session", sessionId: "codex-1" }).family, "openai");
+  assert.equal(providerBadgeInfo({ kind: "merge", title: "Merge S1" }), undefined);
 });
