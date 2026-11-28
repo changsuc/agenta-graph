@@ -10,6 +10,7 @@ export interface Telemetry {
   summary?: string;
   firstPrompt?: string;
   files: string[];
+  model?: string;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -304,6 +305,7 @@ export async function readAgyTranscript(file: string, initialCwd: string): Promi
   const turns: Turn[] = [];
   let active: Turn | undefined;
   let firstPrompt: string | undefined;
+  let latestModel: string | undefined;
   let userCount = 0;
   let assistantCount = 0;
 
@@ -356,6 +358,8 @@ export async function readAgyTranscript(file: string, initialCwd: string): Promi
         }
       } else if (type === "PLANNER_RESPONSE") {
         const turn = touchTurn(time);
+        const model = string(record.model);
+        if (model) latestModel = model;
         const calls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
         for (const rawCall of calls) {
           const call = object(rawCall);
@@ -414,5 +418,6 @@ export async function readAgyTranscript(file: string, initialCwd: string): Promi
     summary: phases.findLast(phase => phase.reply)?.reply,
     files: [...new Set(phases.flatMap(phase => phase.files))].sort(),
     messageCount: userCount + assistantCount,
+    ...(latestModel ? { model: latestModel } : {}),
   };
 }

@@ -26,22 +26,27 @@ Let the Agy Commander dispatch work to **other Agy (Gemini) sessions** — not o
 
 Always invoke `~/.gemini/config/skills/drive-agy/scripts/drive_agy.py` via `run_command`.
 
-### 1. Start a Standalone Agy (Gemini) Session & Register on Workflow Map
+### 1. List Available Models & Start a Standalone Agy Session (Gemini or Claude)
 ```bash
+# List all models available in `agy` CLI (Gemini 4, Claude Opus/Sonnet, GPT-OSS, etc.)
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py models
+
+# Start a Claude Opus / Sonnet or Gemini session and auto-register on Workflow Map
 python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
   --project "/path/to/project" \
-  --title "s3-2 Gemini 架构调研与原型验证" \
+  --title "s3-2 Claude 重构与架构核查" \
+  --model claude-opus-5-5-medium \
   --workflow-node "s3-2" \
   --workflow-from "m-iter14" \
   --workflow-stage "S3" \
   --workflow-edge fork \
   --workflow-outcome in_progress \
-  --effort medium \
   --mode accept-edits \
   -p "<self-contained task prompt>"
 ```
-- Returns `NEW_CONVERSATION_ID`, `TRANSCRIPT_PATH`, `DURATION_SECONDS`, `RESUME_CMD`, and the session's response.
-- Automatically writes `agent: "agy"` to `<project>/.agy-codex/workflow.json`, appends to `.agy-codex/graph.jsonl`, and links the node to the active main Commander.
+- Returns `NEW_CONVERSATION_ID`, `MODEL`, `TRANSCRIPT_PATH`, `DURATION_SECONDS`, `RESUME_CMD`, and the session's response.
+- Automatically writes `agent: "agy"` and `model` to `<project>/.agy-codex/workflow.json`, appends to `.agy-codex/graph.jsonl`, and links the node to the active main Commander. The VS Code `Workflow Map` renders distinct **`✦ Claude Opus`** / **`✦ Claude Sonnet`** (amber) vs **`✦ Gemini`** (cyan) badges automatically.
+- Note: native `invoke_subagent` only accepts `inherit / pro / flash / flash_lite`, so always use `drive_agy.py new/send --model ...` when you want to dispatch a specific Claude or Gemini model.
 
 ### 2. Send a Follow-Up Prompt to an Existing Agy Session
 ```bash

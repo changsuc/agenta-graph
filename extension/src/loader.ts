@@ -50,7 +50,7 @@ interface Group {
   project: Project;
   events: Map<string, LedgerEvent[]>;
   ids: Set<string>;
-  agyMeta: Map<string, { title?: string }>;
+  agyMeta: Map<string, { title?: string; model?: string }>;
 }
 
 const exec = promisify(execFile);
@@ -134,7 +134,7 @@ function buildSession(
   events: LedgerEvent[],
   row: StateThread | undefined,
   threadName: string | undefined,
-  agyInfo: { title?: string } | undefined,
+  agyInfo: { title?: string; model?: string } | undefined,
   agyBrainRoot: string,
 ): Session {
   const fallback = truncateText(displayTitle(row?.title ?? ""), 90);
@@ -144,6 +144,7 @@ function buildSession(
   const session: Session = {
     id,
     ...(agent ? { agent } : {}),
+    ...(agyInfo?.model ? { model: agyInfo.model } : {}),
     parentId: string(row?.parent_thread_id),
     title: id === mainThread
       ? mainThread
@@ -168,6 +169,10 @@ function buildSession(
     }
     if (event.agent === "agy") {
       session.agent = "agy";
+    }
+    const eventModel = string(event.model);
+    if (eventModel) {
+      session.model = eventModel;
     }
     session.branch = string(event.branch) ?? session.branch;
     session.parentId = string(event.parent_id) ?? session.parentId;
@@ -229,6 +234,9 @@ function completeSession(session: Session, events: LedgerEvent[], row?: StateThr
   if (telemetry) {
     session.files = telemetry.files;
     session.messageCount = telemetry.messageCount;
+    if (telemetry.model) {
+      session.model = telemetry.model;
+    }
   }
   session.firstPrompt = telemetry?.firstPrompt ?? userInstruction(row?.first_user_message ?? "");
   const latestSummary = string(events.findLast(event => string(event.summary))?.summary);
@@ -354,13 +362,13 @@ export class GraphLoader {
       const rawProjectName = [...events.values()].flat().map(event => string(event.project)).find(Boolean);
       const projectName = rawProjectName && !rawProjectName.includes("/") && !rawProjectName.includes("\\") ? rawProjectName : undefined;
       const label = projectName ?? string(named.find(project => resolve(project.path) === root)?.name) ?? (basename(root) || root);
-      const agyMeta = new Map<string, { title?: string }>();
+      const agyMeta = new Map<string, { title?: string; model?: string }>();
       const ids = new Set(events.keys());
       for (const node of workflow?.nodes ?? []) {
         if (node.agent === "agy" && node.sessionId) {
           ids.add(node.sessionId);
           if (!agyMeta.has(node.sessionId)) {
-            agyMeta.set(node.sessionId, { title: node.title });
+            agyMeta.set(node.sessionId, { title: node.title, model: node.model });
           }
         }
       }

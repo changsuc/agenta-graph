@@ -34,6 +34,7 @@ export interface LedgerEvent {
   project?: string | null;
   thread_id: string;
   agent?: string | null;
+  model?: string | null;
   parent_id?: string | null;
   branch?: string | null;
   title?: string | null;
@@ -68,6 +69,7 @@ export interface Milestone {
 export interface Session {
   id: string;
   agent?: SessionAgent;
+  model?: string;
   parentId?: string;
   title: string;
   branch?: string;

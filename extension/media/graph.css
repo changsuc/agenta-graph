@@ -360,7 +360,11 @@ button:disabled { opacity: .6; cursor: default; }
 .workflow-dot.selected .workflow-core { stroke: var(--vscode-focusBorder); }
 .workflow-dot.selected { opacity: 1; }
 .workflow-dot.agent-agy .agy-star-node { fill: #38bdf8; stroke: var(--vscode-editor-background); stroke-width: 1px; }
+.workflow-dot.agent-family-claude .agy-star-node { fill: #f59e0b; }
+.workflow-dot.agent-family-gpt .agy-star-node { fill: #34d399; }
 .agent-badge.agent-agy { color: #38bdf8; border-color: color-mix(in srgb, #38bdf8 55%, var(--border)); }
+.agent-badge.agent-family-claude { color: #f59e0b; border-color: color-mix(in srgb, #f59e0b 55%, var(--border)); }
+.agent-badge.agent-family-gpt { color: #34d399; border-color: color-mix(in srgb, #34d399 55%, var(--border)); }
 .workflow-row.dimmed, .workflow-dot.dimmed { opacity: .28; }
 
 .workflow-row {

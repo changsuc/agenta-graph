@@ -1462,8 +1462,18 @@ test("reads Agy transcripts natively, binds Agy workflow nodes, and counts upper
   const wfNode = project.workflow.nodes.find(node => node.id === "agy-node-1");
   assert.ok(wfNode);
   assert.equal(wfNode.agent, "agy");
+  assert.equal(wfNode.model, "gemini-4-neon-medium");
+  assert.equal(agySession.model, "gemini-4-neon-medium");
   assert.equal(wfNode.status, "done");
   assert.equal(wfNode.activeMs, 60_000);
   assert.equal(wfNode.phaseCount, 1);
   assert.equal(project.workflow.commanders[0].turnCount, 2);
+
+  // Verify Claude vs Gemini model badge classification from workflow.js
+  const { agyBadgeInfo } = await import("../media/workflow.js");
+  assert.deepEqual(agyBadgeInfo("claude-opus-5-5-medium"), { label: "✦ Claude Opus", family: "claude" });
+  assert.deepEqual(agyBadgeInfo("claude-sonnet-5-5-high"), { label: "✦ Claude Sonnet", family: "claude" });
+  assert.deepEqual(agyBadgeInfo("gemini-4-neon-medium"), { label: "✦ Gemini", family: "gemini" });
+  assert.deepEqual(agyBadgeInfo("gpt-oss-120b-medium"), { label: "✦ GPT", family: "gpt" });
+  assert.deepEqual(agyBadgeInfo(undefined), { label: "✦ Agy", family: "agy" });
 });

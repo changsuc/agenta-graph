@@ -109,6 +109,7 @@ def append_graph_event(
     status: str = "",
     summary: str = "",
     branch: str = "",
+    model: str = "",
 ) -> Path:
     ledger = Path(os.path.abspath(project_dir)) / ".agy-codex" / "graph.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +121,7 @@ def append_graph_event(
         "event": event,
         "thread_id": conversation_id,
         "agent": "agy",
+        **({"model": model} if model else {}),
         "parent_id": "agy-main",
         "branch": branch or conversation_id[:8],
         "title": (title or "")[:120],
@@ -144,6 +146,7 @@ def sync_workflow_node(
     edge_label: Optional[str] = None,
     outcome: Optional[str] = None,
     summary: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> Optional[str]:
     if not os.path.isfile(WORKFLOW_GRAPH_SCRIPT):
         return None
@@ -159,6 +162,8 @@ def sync_workflow_node(
         "--title", title,
         "--session-id", conversation_id,
     ]
+    if model:
+        cmd += ["--model", model]
     if stage:
         cmd += ["--stage", stage]
     if outcome:
@@ -510,6 +515,24 @@ def cmd_summary(args: argparse.Namespace) -> None:
     print(f"\n--- [Cursor: total_steps={info['total_steps']} | Next incremental cmd: --from-step {info['total_steps']}] ---")
 
 
+def cmd_models(args: argparse.Namespace) -> None:
+    agy = find_agy_bin()
+    proc = subprocess.run([agy, "models"], text=True)
+    if proc.returncode != 0:
+        sys.exit(proc.returncode)
+
+
+def detect_latest_model(conversation_id: str) -> str:
+    tpath = transcript_path_for(conversation_id)
+    if not tpath.is_file():
+        return ""
+    try:
+        info = parse_agy_transcript(tpath)
+        return info["models"][-1] if info["models"] else ""
+    except Exception:
+        return ""
+
+
 def cmd_new(args: argparse.Namespace) -> None:
     project_dir = os.path.abspath(args.project)
     if not os.path.isdir(project_dir):
@@ -531,10 +554,11 @@ def cmd_new(args: argparse.Namespace) -> None:
     status = str(res.get("status") or "SUCCESS")
     response = str(res.get("response") or "").strip()
     dur = res.get("duration_seconds")
+    model = detect_latest_model(cid) or (args.model or "")
     summary = args.workflow_summary or (response.splitlines()[0][:180] if response else "")
 
-    append_graph_event(project_dir, "spawn", cid, title=title, status="running", summary=prompt[:240], branch=args.branch or "")
-    append_graph_event(project_dir, "turn_done", cid, title=title, status="done" if status == "SUCCESS" else "aborted", summary=summary)
+    append_graph_event(project_dir, "spawn", cid, title=title, status="running", summary=prompt[:240], branch=args.branch or "", model=model)
+    append_graph_event(project_dir, "turn_done", cid, title=title, status="done" if status == "SUCCESS" else "aborted", summary=summary, model=model)
 
     if not args.no_workflow:
         sync_workflow_node(
@@ -549,10 +573,13 @@ def cmd_new(args: argparse.Namespace) -> None:
             edge_label=args.workflow_edge_label,
             outcome=args.workflow_outcome,
             summary=summary or None,
+            model=model or None,
         )
 
     print(f"NEW_CONVERSATION_ID: {cid}")
     print(f"AGENT: agy")
+    if model:
+        print(f"MODEL: {model}")
     print(f"STATUS: {status}")
     if dur is not None:
         print(f"DURATION_SECONDS: {dur:.2f}" if isinstance(dur, (int, float)) else f"DURATION_SECONDS: {dur}")
@@ -722,6 +749,9 @@ def main() -> None:
     p_list.add_argument("-q", "--query", help="Filter by keyword in title, ID, or transcript")
     p_list.add_argument("-n", "--limit", type=int, default=15)
     p_list.set_defaults(func=cmd_list)
+
+    p_models = sub.add_parser("models", help="List available Agy models (Gemini, Claude Opus/Sonnet, GPT-OSS, etc.)")
+    p_models.set_defaults(func=cmd_models)
 
     p_sum = sub.add_parser("summary", help="Structured low-token summary (files, failed cmds, steering history, tail turns)")
     p_sum.add_argument("conversation_id")

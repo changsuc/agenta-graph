@@ -34,6 +34,7 @@ export interface WorkflowNode extends Partial<ActiveTiming> {
   kind: typeof nodeKinds[number];
   title: string;
   agent?: SessionAgent;
+  model?: string;
   stage?: string;
   sessionId?: string;
   phases?: PhaseRange;
@@ -152,7 +153,9 @@ export async function readWorkflow(root: string, warnings: string[]): Promise<Wo
         warnings.push(file + ": ignored invalid agent for " + id);
       }
       return {
-        id, title: displayTitle(title) || id, kind, ...(agent ? { agent } : {}), stage: nonempty(node.stage),
+        id, title: displayTitle(title) || id, kind, ...(agent ? { agent } : {}),
+        ...(nonempty(node.model) ? { model: nonempty(node.model) } : {}),
+        stage: nonempty(node.stage),
         sessionId: nonempty(node.session_id), phases, status: nonempty(node.status), outcome,
         summary: typeof node.summary === "string" && node.summary.trim() ? node.summary : undefined,
       };
@@ -326,6 +329,7 @@ export function bindWorkflow(workflow: Workflow, sessions: Session[]): Workflow 
       const { activeMs, runningSince } = phaseTotals(phases);
       return {
         ...node, agent: node.agent ?? session.agent,
+        model: session.model ?? node.model,
         summary: node.summary ?? (workflowSummary(session.summary ?? "") || (session.firstPrompt && firstSentence(session.firstPrompt))),
         status: session.status, outcome: session.outcome ?? node.outcome,
         archived: session.archived, phaseCount: session.phases.length, updatedAt: session.updatedAt,

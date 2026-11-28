@@ -516,6 +516,7 @@ def cmd_add_node(args: argparse.Namespace) -> None:
         "kind": args.kind,
         "title": args.title,
         "agent": args.agent,
+        "model": args.model,
         "stage": args.stage,
         "session_id": args.session_id,
         "phases": parse_phases(args.phases),
@@ -627,6 +628,7 @@ def sync_outcome_to_graph_ledger(project_dir: str, node: Dict[str, Any], outcome
         "event": ev,
         "thread_id": session_id,
         "agent": node.get("agent") or "codex",
+        **({"model": node["model"]} if node.get("model") else {}),
         "parent_id": "agy-main",
         "branch": session_id[:8],
         "title": (node.get("title") or "")[:80],
@@ -644,7 +646,7 @@ def cmd_update(args: argparse.Namespace) -> None:
     node = find_node(data, args.id)
     if not node:
         sys.exit(f"ERROR: Node not found: {args.id}")
-    for field in ("title", "kind", "agent", "stage", "summary", "outcome", "status", "session_id"):
+    for field in ("title", "kind", "agent", "model", "stage", "summary", "outcome", "status", "session_id"):
         val = getattr(args, field, None)
         if val is not None:
             node[field] = val
@@ -671,7 +673,12 @@ def cmd_show(args: argparse.Namespace) -> None:
     print("\nNodes:")
     for n in data["nodes"]:
         sid = f" session={n['session_id'][:8]}" if n.get("session_id") else ""
-        agent = f"[{n['agent']}] " if n.get("agent") else ""
+        if n.get("agent") and n.get("model"):
+            agent = f"[{n['agent']}/{n['model']}] "
+        elif n.get("agent"):
+            agent = f"[{n['agent']}] "
+        else:
+            agent = ""
         stage = f"[{n['stage']}] " if n.get("stage") else ""
         summary = f" — {n['summary']}" if n.get("summary") else ""
         print(f"  - {n['id']} ({n['kind']}): {agent}{stage}{n['title']}{sid}{summary}")
@@ -910,6 +917,7 @@ def main() -> None:
     p_add.add_argument("--id", help="Stable node ID (auto-derived if omitted)")
     p_add.add_argument("--kind", default="session", choices=NODE_KINDS)
     p_add.add_argument("--agent", choices=NODE_AGENTS, help="Executor agent type (codex or agy)")
+    p_add.add_argument("--model", help="Optional model identifier (e.g. claude-opus-5-5-medium, gemini-4-neon-high)")
     p_add.add_argument("--title", required=True)
     p_add.add_argument("--stage")
     p_add.add_argument("--session-id")
@@ -948,6 +956,7 @@ def main() -> None:
     p_upd.add_argument("--title")
     p_upd.add_argument("--kind", choices=NODE_KINDS)
     p_upd.add_argument("--agent", choices=NODE_AGENTS, help="Executor agent type (codex or agy)")
+    p_upd.add_argument("--model", help="Optional model identifier (e.g. claude-opus-5-5-medium, gemini-4-neon-high)")
     p_upd.add_argument("--stage")
     p_upd.add_argument("--summary")
     p_upd.add_argument("--outcome", choices=OUTCOMES, help="Branch outcome/disposition (e.g. abandoned=dead-end X, parked=paused)")

@@ -1,4 +1,4 @@
-import { phaseRangeLabel, renderWorkflow, workflowKinds } from "./workflow.js";
+import { agyBadgeInfo, phaseRangeLabel, renderWorkflow, workflowKinds } from "./workflow.js";
 import { createUnreadDot, setNotifyButton } from "./notify.js";
 import { auditPhases, durationLabel as createDurationLabel, elapsedDuration, formatDuration } from "./timing.js";
 
@@ -587,7 +587,10 @@ function workflowContext(selection, node, isOps, hasSession) {
   if (node) {
     const badges = element("div", "detail-status");
     badges.append(element("span", "badge workflow-type", workflowKinds[node.kind]));
-    if (node.agent === "agy") badges.append(element("span", "badge agent-badge agent-agy", "✦ Agy"));
+    if (node.agent === "agy") {
+      const info = agyBadgeInfo(node.model);
+      badges.append(element("span", "badge agent-badge agent-agy agent-family-" + info.family, info.label));
+    }
     if (node.stage) badges.append(element("span", "badge", node.stage));
     const range = phaseRangeLabel(node.phases);
     if (range) badges.append(element("span", "badge workflow-phase-range", range));
@@ -852,6 +855,10 @@ function renderDetails() {
     const copyResume = button("Copy resume", "plain copy-resume", () => send("copyResume"));
     copyResume.dataset.threadId = session.id;
     id.append(copyResume);
+  }
+  const activeModel = session.model ?? workflowNode?.model;
+  if (activeModel) {
+    field("Model", activeModel, true);
   }
   if (phase) {
     field("Phase execution", phase.status);

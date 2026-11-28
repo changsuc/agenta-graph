@@ -1,5 +1,15 @@
 export const workflowKinds = { plan: "Plan", session: "Session", merge: "Merge", milestone: "Milestone", ops: "Ops" };
 
+export function agyBadgeInfo(model) {
+  const m = typeof model === "string" ? model.trim() : "";
+  if (/claude[-_ ]*opus/i.test(m)) return { label: "✦ Claude Opus", family: "claude" };
+  if (/claude[-_ ]*sonnet/i.test(m)) return { label: "✦ Claude Sonnet", family: "claude" };
+  if (/claude/i.test(m)) return { label: "✦ Claude", family: "claude" };
+  if (/gemini/i.test(m)) return { label: "✦ Gemini", family: "gemini" };
+  if (/gpt/i.test(m)) return { label: "✦ GPT", family: "gpt" };
+  return { label: "✦ Agy", family: "agy" };
+}
+
 export function phaseRangeLabel(range) {
   if (!range) return undefined;
   const [start, end] = range;
@@ -18,8 +28,9 @@ function drawNode(svg, row) {
   const { x, y } = row;
   const terminal = row.kind !== "merge" && row.kind !== "plan" &&
     (row.outcome === "abandoned" || row.outcome === "parked") ? row.outcome : undefined;
+  const agyInfo = row.agent === "agy" ? agyBadgeInfo(row.model) : undefined;
   const node = svg("g", { class: "workflow-dot kind-" + row.kind
-    + (row.agent === "agy" ? " agent-agy" : "")
+    + (agyInfo ? " agent-agy agent-family-" + agyInfo.family : "")
     + (row.archived ? " archived" : "")
     + (terminal ? " outcome-" + terminal : "") });
   applyBranchColor(node, row);
@@ -65,7 +76,7 @@ function drawNode(svg, row) {
       : row.kind === "plan" ? "总方案 / 规划节点（Plan）"
         : row.kind === "merge" ? "逻辑合并 / 决策节点（Merge）"
           : row.kind === "milestone" ? "里程碑 / 封板节点（Milestone）"
-            : row.agent === "agy" ? "Agy (Gemini) 执行会话（Session）"
+            : row.agent === "agy" ? (agyInfo.label.replace(/^✦\s*/, "") + " 执行会话（Agy" + (row.model ? " · " + row.model : "") + "）")
               : "Codex 执行节点（Session）";
   node.append(tip);
   return node;
@@ -220,8 +231,9 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
     title.title = updated?.title ? node.title + "\n" + updated.title : node.title;
     if (stage) control.append(element("span", "badge workflow-stage", stage));
     if (node.agent === "agy") {
-      const agentBadge = element("span", "badge agent-badge agent-agy", "✦ Agy");
-      agentBadge.title = "由 Agy (Gemini) 会话执行";
+      const info = agyBadgeInfo(node.model);
+      const agentBadge = element("span", "badge agent-badge agent-agy agent-family-" + info.family, info.label);
+      agentBadge.title = "由 Agy 会话执行" + (node.model ? "（模型：" + node.model + "）" : "");
       control.append(agentBadge);
     }
     if (node.sessionId && options.unread?.has(project.root + "\0" + node.sessionId)) {
