@@ -1481,3 +1481,54 @@ test("reads Agy transcripts natively, binds Agy workflow nodes, and counts upper
   assert.equal(providerBadgeInfo({ kind: "session", sessionId: "codex-1" }).family, "openai");
   assert.equal(providerBadgeInfo({ kind: "merge", title: "Merge S1" }), undefined);
 });
+
+test("parses auxiliary blind-audit reviews on workflow nodes without adding standalone rows", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-codex-reviews-"));
+  const root = join(dir, "proj");
+  await mkdir(join(root, ".agy-codex"), { recursive: true });
+  await writeFile(join(root, ".agy-codex", "workflow.json"), JSON.stringify({
+    version: 1,
+    project: root,
+    nodes: [
+      {
+        id: "s1",
+        kind: "session",
+        title: "Dispersion comparison",
+        stage: "S1",
+        outcome: "in_progress",
+        reviews: [
+          {
+            id: "rev-1",
+            verdict: "caution",
+            reviewer: "agy-blind",
+            model: "gemini-4-pro",
+            session_id: "subagent-audit-1",
+            summary: "Force diff is small (0.014-0.081 eV/A), but high-density stability needs a direct sp3 check.",
+            updated_at: "2026-11-29T12:40:00+08:00",
+          },
+          {
+            id: "rev-bad",
+            verdict: "invalid_verdict",
+            summary: "Should be ignored with warning.",
+          },
+        ],
+      },
+    ],
+    edges: [],
+  }, null, 2), "utf8");
+
+  const warnings = [];
+  const wf = await readWorkflow(root, warnings);
+  assert.ok(wf);
+  assert.equal(wf.nodes.length, 1);
+  assert.equal(wf.nodes[0].reviews.length, 1);
+  assert.equal(wf.nodes[0].reviews[0].verdict, "caution");
+  assert.equal(wf.nodes[0].reviews[0].sessionId, "subagent-audit-1");
+  assert.equal(warnings.length, 1);
+
+  const { auditBadgeInfo } = await import("../media/workflow.js");
+  const badge = auditBadgeInfo(wf.nodes[0].reviews);
+  assert.equal(badge.verdict, "caution");
+  assert.equal(badge.label, "! caution");
+  assert.match(badge.title, /agy-blind/);
+});

@@ -28,6 +28,26 @@ export function phaseRangeLabel(range) {
   return start === end ? "P" + start : "P" + start + "–P" + end;
 }
 
+const auditVerdictMeta = {
+  pass: { prefix: "✓", text: "audited" },
+  caution: { prefix: "!", text: "caution" },
+  rework: { prefix: "↻", text: "rework" },
+  override: { prefix: "≠", text: "override" },
+};
+
+export function auditBadgeInfo(reviews) {
+  if (!Array.isArray(reviews) || !reviews.length) return undefined;
+  const latest = reviews[reviews.length - 1];
+  const meta = auditVerdictMeta[latest.verdict] ?? { prefix: "·", text: latest.verdict };
+  const suffix = reviews.length > 1 ? " ×" + reviews.length : "";
+  const who = [latest.reviewer, latest.model].filter(Boolean).join(" / ");
+  return {
+    verdict: latest.verdict,
+    label: meta.prefix + " " + meta.text + suffix,
+    title: "盲审过滤（" + (who || "blind-audit") + "）：" + latest.summary,
+  };
+}
+
 function applyBranchColor(element, { wave, shade }) {
   if (wave === undefined) return;
   element.classList.add("workflow-wave-" + (wave % 6), "workflow-shade-" + Math.min(shade, 3));
@@ -263,6 +283,12 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
       control.append(statusLabel(node.status));
     }
     if (node.outcome) control.append(outcomeLabel(node.outcome));
+    const audit = auditBadgeInfo(node.reviews);
+    if (audit) {
+      const auditEl = element("span", "badge audit-badge verdict-" + audit.verdict, audit.label);
+      auditEl.title = audit.title;
+      control.append(auditEl);
+    }
     if (node.archived) {
       const arch = element("span", "badge archive-badge", "archived");
       arch.title = "该会话已在 Codex 中归档";

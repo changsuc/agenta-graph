@@ -27,6 +27,11 @@ EXIT_CODE_RE = re.compile(r"(?:Exit code|exit_code|returncode|Process exited wit
 FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 JS_EXEC_CMD_RE = re.compile(r'exec_command\(\s*\{\s*cmd\s*:\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', re.DOTALL)
 JS_WRITE_STDIN_RE = re.compile(r'write_stdin\(\s*\{[^}]*?chars\s*:\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', re.DOTALL)
+ARTIFACT_PATH_RE = re.compile(
+    r"(?:(?:/|\./|\.\./)[^\s`\"'()<>|;,]+?\.(?:csv|tsv|json|jsonl|extxyz|xyz|md|log|txt|py|sh|yaml|yml|toml|out|err)"
+    r"|(?:/|\./)[^\s`\"'()<>|;,]*?SHA256SUMS\b"
+    r"|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.(?:csv|tsv|json|jsonl|extxyz|xyz|md)\b)"
+)
 
 # Safe single-call budget (~32 KB) so Antigravity's 46 KB tool output limit never blindly cuts the middle
 SAFE_TOTAL_CHARS_BUDGET = 32000
@@ -678,6 +683,67 @@ def _select_messages(
     return tail_part
 
 
+def _extract_artifact_paths(data: RolloutData, messages: list[MessageEvent | None]) -> list[str]:
+    priority_exts = (".csv", ".tsv", ".json", ".jsonl", ".extxyz", ".xyz", "SHA256SUMS")
+    seen: dict[str, int] = {}
+
+    def _scan(text: str) -> None:
+        if not text:
+            return
+        for m in ARTIFACT_PATH_RE.finditer(text):
+            raw = m.group(0).rstrip(".,:;!?])}>")
+            if len(raw) < 6 or raw.startswith("http") or any(ch in raw for ch in "*{}?$"):
+                continue
+            if raw.startswith("/") and raw.count("/") < 2:
+                continue
+            prio = 0 if any(raw.endswith(ext) for ext in priority_exts) else 1
+            if raw not in seen or prio < seen[raw]:
+                seen[raw] = prio
+
+    for t in data.tools:
+        _scan(t.summary)
+        _scan(t.output_snippet)
+    for item in messages:
+        if item is not None:
+            _scan(item.text)
+
+    ordered = sorted(seen.keys(), key=lambda p: (seen[p], p))
+    return ordered[:25]
+
+
+def build_facts_digest(data: RolloutData, messages: list[MessageEvent | None]) -> str:
+    lines: list[str] = ["=== TURN FACTS DIGEST (Ground Truth First) ==="]
+    if data.touched_files:
+        lines.append(f"- Touched files ({len(data.touched_files)}):")
+        for fpath, action in list(data.touched_files.items())[:20]:
+            lines.append(f"  - `{action}`: `{fpath}`")
+        if len(data.touched_files) > 20:
+            lines.append(f"  - ... ({len(data.touched_files) - 20} more)")
+    else:
+        lines.append("- Touched files: none")
+
+    cmds = [t for t in data.tools if t.kind in ("cmd", "patch")]
+    failed_cmds = [t for t in cmds if t.exit_code not in (None, 0)]
+    lines.append(f"- Commands/patches executed: {len(cmds)} (non-zero exit: {len(failed_cmds)})")
+    if failed_cmds:
+        lines.append("  - Failed commands:")
+        for t in failed_cmds[-8:]:
+            lines.append("    " + format_tool_line(t))
+    if cmds:
+        lines.append(f"  - Recent commands (last {min(len(cmds), 10)}):")
+        for t in cmds[-10:]:
+            lines.append("    " + format_tool_line(t))
+
+    artifacts = _extract_artifact_paths(data, messages)
+    if artifacts:
+        lines.append(f"- Referenced data/artifact paths ({len(artifacts)} — inspect raw files before trusting prose):")
+        for ap in artifacts:
+            lines.append(f"  - `{ap}`")
+
+    lines.append("=== END TURN FACTS DIGEST ===")
+    return "\n".join(lines)
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     base = codex_home()
     target, meta = resolve_target(base, args.target)
@@ -693,7 +759,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         print(f"# CWD: {meta['cwd']} | Updated: {format_ts(meta.get('updated_at'))}")
     print(f"# File: {target} (lines={data.total_lines}, from_line={args.from_line})\n")
 
-    if not data.messages and not (args.show_tools and data.tools):
+    if not data.messages and not ((args.show_tools or args.facts_first or args.facts_only) and data.tools):
         if args.from_line > 1:
             print(f"[No new messages or tool events since line {args.from_line} (file has {data.total_lines} lines).]")
         else:
@@ -711,6 +777,17 @@ def cmd_read(args: argparse.Namespace) -> int:
         )
 
     selected = _select_messages(data.messages, head=args.head, tail=effective_tail, msg_range=args.msg)
+
+    if args.facts_only:
+        print(build_facts_digest(data, selected))
+        print()
+        print(
+            f"[Prose omitted by --facts-only ({len(data.messages)} message(s) in range). "
+            f"Inspect raw artifact files first; re-run without --facts-only if prose is needed.]"
+        )
+        print_cursor_footer(data)
+        return 0
+
     per_msg_cap = args.max_chars if args.max_chars > 0 else (0 if args.chunk > 0 else DEFAULT_SINGLE_MSG_CAP)
 
     rendered_blocks: list[str] = []
@@ -733,7 +810,14 @@ def cmd_read(args: argparse.Namespace) -> int:
                 f"kept first/last {per_msg_cap // 2} chars and omitted {omitted_chars} middle chars. "
                 f"Use `read \"{args.target}\" --msg {item.msg_index} -m {per_msg_cap} --chunk 2` to inspect the middle."
             )
-        lines_out.append(f"[#{item.msg_index:02d} | L{item.line_no} | {item.role.upper()}]:\n{text}\n")
+        if args.facts_first and item.role == "assistant":
+            lines_out.append(
+                f"[#{item.msg_index:02d} | L{item.line_no} | ASSISTANT | CODEX_PROSE_UNVERIFIED — verify claims against raw data/commands above]:\n"
+                f"{text}\n"
+                f"[END_CODEX_PROSE #{item.msg_index:02d}]\n"
+            )
+        else:
+            lines_out.append(f"[#{item.msg_index:02d} | L{item.line_no} | {item.role.upper()}]:\n{text}\n")
         block_str = "\n".join(lines_out)
         rendered_blocks.append(block_str)
         total_chars += len(block_str)
@@ -745,6 +829,9 @@ def cmd_read(args: argparse.Namespace) -> int:
         )
 
     print_long_session_diagnostics(notices)
+    if args.facts_first:
+        print(build_facts_digest(data, selected))
+        print()
     for b in rendered_blocks:
         print(b)
     print_cursor_footer(data)
@@ -825,7 +912,14 @@ def cmd_summary(args: argparse.Namespace) -> int:
                 f"kept first/last {per_msg_cap // 2} chars and omitted {omitted_chars} middle chars. "
                 f"Run `read \"{args.target}\" --msg {m.msg_index} -m {per_msg_cap} --chunk 2` to view the middle."
             )
-        block_lines.append(f"\n[#{m.msg_index:02d} | L{m.line_no} | {m.role.upper()}]:\n{txt}\n")
+        if getattr(args, "quarantine_prose", False) and m.role == "assistant":
+            block_lines.append(
+                f"\n[#{m.msg_index:02d} | L{m.line_no} | ASSISTANT | CODEX_PROSE_UNVERIFIED — verify claims against raw data/commands above]:\n"
+                f"{txt}\n"
+                f"[END_CODEX_PROSE #{m.msg_index:02d}]\n"
+            )
+        else:
+            block_lines.append(f"\n[#{m.msg_index:02d} | L{m.line_no} | {m.role.upper()}]:\n{txt}\n")
         rendered_recent.append("\n".join(block_lines))
 
     print_long_session_diagnostics(notices)
@@ -927,6 +1021,11 @@ def main() -> int:
         help=f"Head+tail cap per tail message (default: {DEFAULT_SINGLE_MSG_CAP}, 0 = unlimited).",
     )
     p_sum.add_argument("--from-line", type=int, default=1, help="Start reading from this 1-based JSONL line number.")
+    p_sum.add_argument(
+        "--quarantine-prose",
+        action="store_true",
+        help="Wrap assistant prose in [CODEX_PROSE_UNVERIFIED] boundaries to discourage anchoring on Codex framing.",
+    )
     p_sum.set_defaults(func=cmd_summary)
 
     p_read = sub.add_parser("read", help="Read and slice a Codex session by path, id, keyword, or @latest.")
@@ -945,6 +1044,16 @@ def main() -> int:
     )
     p_read.add_argument("--chunk", type=int, default=0, help="1-based chunk index to read middle segments of an oversized message.")
     p_read.add_argument("--show-tools", action="store_true", help="Show tool calls executed before each message.")
+    p_read.add_argument(
+        "--facts-first",
+        action="store_true",
+        help="Print a ground-truth Facts Digest (files, commands, data paths) first and wrap assistant prose as unverified.",
+    )
+    p_read.add_argument(
+        "--facts-only",
+        action="store_true",
+        help="Print only the ground-truth Facts Digest (files, commands, data paths) and omit assistant prose completely.",
+    )
     p_read.add_argument("--include-noise", action="store_true", help="Include injected instruction/context blocks.")
     p_read.set_defaults(func=cmd_read)
 

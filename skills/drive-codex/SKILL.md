@@ -44,7 +44,11 @@ EOF
 
 # Fire-and-forget (do not wait for completion)
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>" -m "<prompt>" --no-wait
+
+# Facts-only readout (returns touched files, commands/exit codes, and data paths with ZERO Codex prose)
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>" -m "<prompt>" --facts-only
 ```
+- **Automatic Facts-First Isolation**: By default, `send`, `reply`, and `watch` call `read_session.py --facts-first`, printing `=== TURN FACTS DIGEST ===` (commands, exit codes, touched files, referenced CSV/JSON paths) **above** `[CODEX_PROSE_UNVERIFIED]`. Pass `--facts-only` whenever you want zero Codex prose in the Commander's context.
 
 ### 3. Open a Brand-New Standalone Desktop Session in a Target Project
 Requires at least one existing Codex Desktop session to act as `--launcher` (defaults to `@latest` in the same project or globally).
@@ -75,7 +79,9 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py mark "<uuid>"
   --event in_progress --status in_progress -s "<what is currently running/pending>"
 
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py mark "<uuid>" \
-  --event audit --status pass -s "<1-sentence verified conclusion>"
+  --event audit --status pass \
+  --verdict caution --reviewer agy-blind --auditor-session "<subagent_conv_id>" \
+  -s "<1-sentence verified conclusion>"
 
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py mark "<uuid>" \
   --event merge --status merged \
@@ -128,13 +134,15 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py review \
 - Pass `--dry-run` to preview the exact review prompt before dispatching, or `--thread <codex_uuid>` to reuse an existing reviewer session.
 - Conversely, inside Codex Desktop, the user can also invoke Codex's own `$audit-agy` skill (`~/.codex/skills/audit-agy/`) to pull and audit any Agy session directly.
 
-## Recommended Supervision Loop (Agy + Codex + Workflow Graph)
+## Recommended Supervision Loop (Layered Isolation: Pattern B + Optional Pattern C)
 
-Combine four skills into a clean closed loop:
-1. **Dispatch & Map**: Use `drive-codex` (`new` with `--workflow-from` / `--workflow-stage`, then `send`) to assign well-scoped tasks while keeping `.agy-codex/workflow.json` aligned with the logical plan.
-2. **Verify & Audit**: Inspect the incremental readout returned by `send` (or run `read-codex-session` on any child subagent threads) and apply `audit-codex` standards—check actual commands, exit codes, and patches rather than trusting Codex's prose summary.
-3. **Steer or Conclude**: If logical flaws, unverified claims, or goal drift appear, send a concise corrective prompt via `drive-codex send`. Once verified, run `drive-codex mark --event audit --status pass -s "<conclusion>"` to record the outcome in both `graph.jsonl` and `workflow.json`.
-4. **Logical Merge & Fork**: When parallel branches converge into a decision before starting the next stage, record a logical merge node via `workflow-graph` (`merge`) or `drive-codex mark --event merge --workflow-from ...`, then fork the next stage's sessions from that merge node.
+Combine four skills into a low-latency, anti-contamination closed loop:
+1. **Dispatch with Upstream Hygiene**: Use `drive-codex` (`new` / `send`). In prompts that ask Codex for comparisons or recommendations, explicitly instruct Codex to: (a) separate raw data tables/file paths from its recommendation section, (b) justify any rejection or "not recommended" claim against real physical/engineering scales, and (c) describe variants by physical meaning rather than inventing opaque shorthand codes.
+2. **Verify & Selectively Isolate (Pattern B)**:
+   - Routine ops turns (job submission, OOM retry, file sync, simple queue checks) stay direct via `send`/`watch` (zero extra latency; facts-first digest automatically precedes quarantined prose).
+   - At **major gates** (experiment comparison conclusions, Go/No-Go rejections, big compute/pivot requests, or before `merge` nodes), invoke `audit-codex`'s **stateless blind-review subagent** (fresh context, two-step raw-data-first then Codex-prose cross-check, three-way neutrality). Default to native `invoke_subagent(TypeName="research")`; for major scientific/architecture forks where cross-model **Claude** review is warranted, **explicitly ask the user first** and invoke Claude only after approval.
+3. **Optional Track Sub-Commander (Pattern C)**: Trigger on demand when a track is expected to take **≥ 5 iterative debug/ops turns** or manage **≥ 2 related Codex sessions**. Register in the top `commanders` mini-tree (`workflow_graph.py commander register --role sub --parent <main_cmd_id> --manages ...`). The Sub-Commander autonomously handles Slurm monitoring, OOM retries, and syncs, but must run Pattern B blind review and escalate scientific direction, Go/No-Go rejections, and major GPU budget decisions to Main Commander and the user.
+4. **Auxiliary Audit Tags & Clean Workflow Map**: Never add standalone flowchart nodes for intermediate filter/audit subagents. Record blind-review verdicts as auxiliary badges on existing `session` or `merge` nodes via `drive_codex.py mark --event audit --verdict <pass|caution|rework|override> --auditor-session <id> -s "..."` (or `workflow_graph.py audit`), then record terminal `merge`/`park`/`abandon` outcomes cleanly.
 
 ## Operational Guardrails
 

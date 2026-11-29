@@ -1,4 +1,4 @@
-import { phaseRangeLabel, providerBadgeInfo, renderWorkflow, workflowKinds } from "./workflow.js";
+import { auditBadgeInfo, phaseRangeLabel, providerBadgeInfo, renderWorkflow, workflowKinds } from "./workflow.js";
 import { createUnreadDot, setNotifyButton } from "./notify.js";
 import { auditPhases, durationLabel as createDurationLabel, elapsedDuration, formatDuration } from "./timing.js";
 
@@ -542,7 +542,8 @@ function applyWorkflowFocus() {
   for (const { project, workflowNode: node, row, dot } of controls.values()) {
     if (!node) continue;
     const searchable = [project.label, node.id, node.title, node.stage, node.summary, node.status,
-      node.outcome, node.outcome?.replace("_", "-")].join(" ").toLowerCase();
+      node.outcome, node.outcome?.replace("_", "-"),
+      ...(node.reviews ?? []).flatMap(r => [r.verdict, r.reviewer, r.summary])].join(" ").toLowerCase();
     const dimmed = (activeWorkflow && !node.active) || !terms.every(term => searchable.includes(term));
     row.classList.toggle("dimmed", dimmed);
     dot.classList.toggle("dimmed", dimmed);
@@ -598,7 +599,42 @@ function workflowContext(selection, node, isOps, hasSession) {
     if (range) badges.append(element("span", "badge workflow-phase-range", range));
     if (node.status && !node.sessionId) badges.append(statusLabel(node.status));
     if (node.outcome && !hasSession) badges.append(outcomeLabel(node.outcome));
+    const auditInfo = auditBadgeInfo(node.reviews);
+    if (auditInfo) {
+      const auditBadge = element("span", "badge audit-badge verdict-" + auditInfo.verdict, auditInfo.label);
+      auditBadge.title = auditInfo.title;
+      badges.append(auditBadge);
+    }
     content.push(badges, detailSection("Summary", element("p", "", node.summary ?? "No summary recorded.")));
+
+    if (node.reviews?.length) {
+      const revList = element("ul", "workflow-links audit-review-list");
+      for (const rev of node.reviews) {
+        const item = element("li", "audit-review-item");
+        const head = element("div", "audit-review-head");
+        head.append(element("span", "badge audit-badge verdict-" + rev.verdict, rev.verdict));
+        const who = [rev.reviewer, rev.model].filter(Boolean).join(" / ");
+        if (who) head.append(element("span", "badge", who));
+        if (rev.updatedAt) head.append(timeLabel(rev.updatedAt));
+        item.append(head, element("p", "audit-review-summary", rev.summary));
+        if (rev.sessionId) {
+          const resumeCmd = "agy --resume " + rev.sessionId;
+          const sessionRow = element("div", "audit-review-session-row");
+          sessionRow.append(
+            element("code", "audit-review-session", "auditor: " + rev.sessionId),
+            button("Copy agy --resume", "plain audit-copy-resume", event => {
+              vscode.postMessage({ type: "copyText", text: resumeCmd, notify: true });
+              const btn = event.currentTarget;
+              btn.textContent = "Copied";
+              setTimeout(() => { btn.textContent = "Copy agy --resume"; }, 1800);
+            }),
+          );
+          item.append(sessionRow);
+        }
+        revList.append(item);
+      }
+      content.push(detailSection("Blind Audit / Filter (" + node.reviews.length + ")", revList));
+    }
 
     const upstream = element("ul", "workflow-links");
     const downstream = element("ul", "workflow-links");

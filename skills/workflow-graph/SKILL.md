@@ -104,13 +104,25 @@ python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py add-edg
   --from "s2-1" --to "s2-2" --kind ref --label "横向对比"
 ```
 
-### 5. Update a Node's Conclusion or Metadata
+### 5. Update a Node's Conclusion or Attach Auxiliary Blind-Audit Tags (Zero Flowchart Clutter)
 ```bash
 python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py update \
   --project "/path/to/project" \
   --id "s1-1" \
   --summary "完成 AlphaNet E/F 分离选参与隐状态诊断，发现能量/力敏感通道差异"
+
+# Attach a blind-review / filter verdict directly onto an existing session or merge node
+# NEVER create a separate standalone flowchart node for an intermediate audit/filter subagent
+python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py audit \
+  --project "/path/to/project" \
+  --node "s1-1" \
+  --verdict caution \
+  --reviewer agy-blind \
+  --session-id "<subagent_conversation_id>" \
+  --summary "原始力误差仅 0.014–0.081 eV/Å，但高密度碳稳定化需实测灵敏度"
 ```
+- **Why Auxiliary Tags Instead of Extra Nodes**: Intermediate blind-review / filter subagents exist to de-bias conclusions, not to expand the scientific DAG. Attaching them to `node.reviews` surfaces a compact badge on the existing node row and keeps the full audit record inside the node's detail drawer so `Workflow Map` stays clean and readable.
+- **Track Sub-Commanders (Pattern C)**: When using an Agy Sub-Commander to isolate noisy multi-round Codex babysitting from the Main Commander, register it in the top `commanders` mini-tree (`commander register --role sub --parent <main_cmd_id> --manages ...`) rather than adding proxy nodes to `nodes[]`.
 
 ### 6. Inspect & Validate
 ```bash

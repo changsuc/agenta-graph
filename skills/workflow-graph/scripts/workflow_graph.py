@@ -28,6 +28,7 @@ NODE_KINDS = ("plan", "session", "merge", "milestone", "ops")
 EDGE_KINDS = ("flow", "fork", "merge", "ref", "ops")
 NODE_AGENTS = ("codex", "agy")
 OUTCOMES = ("in_progress", "merged", "rework", "parked", "abandoned")
+REVIEW_VERDICTS = ("pass", "caution", "rework", "override")
 TODO_STATUSES = ("todo", "doing", "blocked", "done")
 TODO_PRIORITIES = ("P0", "P1", "P2")
 COMMANDER_ROLES = ("main", "sub")
@@ -210,6 +211,23 @@ def validate_data(data: Dict[str, Any]) -> Tuple[bool, List[str]]:
         agent = n.get("agent")
         if agent is not None and agent not in NODE_AGENTS:
             errors.append(f"node '{nid}' has invalid agent '{agent}' (expected one of {NODE_AGENTS})")
+        reviews = n.get("reviews")
+        if reviews is not None:
+            if not isinstance(reviews, list):
+                errors.append(f"node '{nid}' reviews must be a list")
+            else:
+                for ri, rv in enumerate(reviews):
+                    if not isinstance(rv, dict):
+                        errors.append(f"node '{nid}' reviews[{ri}] is not an object")
+                        continue
+                    verdict = rv.get("verdict")
+                    if verdict not in REVIEW_VERDICTS:
+                        errors.append(
+                            f"node '{nid}' reviews[{ri}] has invalid verdict '{verdict}' "
+                            f"(expected one of {REVIEW_VERDICTS})"
+                        )
+                    if not rv.get("summary") or not isinstance(rv.get("summary"), str):
+                        errors.append(f"node '{nid}' reviews[{ri}] missing string summary")
 
     adj: Dict[str, List[str]] = defaultdict(list)
     indeg: Dict[str, int] = {nid: 0 for nid in node_ids}
@@ -663,6 +681,34 @@ def cmd_update(args: argparse.Namespace) -> None:
             print(f"SYNCED OUTCOME ({args.outcome}) -> {node['session_id']} in {synced}")
 
 
+def cmd_audit(args: argparse.Namespace) -> None:
+    """Attach an auxiliary blind-review / filter verdict to an existing node without adding a standalone node."""
+    data = load_workflow(args.project)
+    node = find_node(data, args.node)
+    if not node:
+        sys.exit(f"ERROR: Node not found: {args.node}")
+    reviews: List[Dict[str, Any]] = node.setdefault("reviews", [])
+    entry: Dict[str, Any] = {
+        "id": args.id or f"rev-{len(reviews) + 1}",
+        "verdict": args.verdict,
+        "reviewer": (args.reviewer or "agy-blind").strip(),
+        "summary": args.summary.strip(),
+        "updated_at": now_iso(),
+    }
+    if args.model:
+        entry["model"] = args.model.strip()
+    if args.session_id:
+        entry["session_id"] = args.session_id.strip()
+    if args.replace:
+        reviews[:] = [r for r in reviews if r.get("id") != entry["id"]]
+    reviews.append(entry)
+    ok, errs = validate_data(data)
+    if not ok:
+        sys.exit("ERROR: Validation failed:\n  - " + "\n  - ".join(errs))
+    saved = save_workflow(args.project, data)
+    print(f"ATTACHED REVIEW '{entry['id']}' ({entry['verdict']}) -> node '{node['id']}' in {saved}")
+
+
 def cmd_show(args: argparse.Namespace) -> None:
     path = workflow_path(args.project)
     if not path.exists():
@@ -680,8 +726,10 @@ def cmd_show(args: argparse.Namespace) -> None:
         else:
             agent = ""
         stage = f"[{n['stage']}] " if n.get("stage") else ""
+        reviews = n.get("reviews") or []
+        rev_tag = f" [audit:{reviews[-1]['verdict']}×{len(reviews)}]" if reviews else ""
         summary = f" — {n['summary']}" if n.get("summary") else ""
-        print(f"  - {n['id']} ({n['kind']}): {agent}{stage}{n['title']}{sid}{summary}")
+        print(f"  - {n['id']} ({n['kind']}): {agent}{stage}{n['title']}{sid}{rev_tag}{summary}")
     print("\nEdges:")
     for e in data["edges"]:
         lbl = f" ({e['label']})" if e.get("label") else ""
@@ -964,6 +1012,21 @@ def main() -> None:
     p_upd.add_argument("--session-id")
     p_upd.add_argument("--phases", help="Optional 1-based inclusive phase range, e.g. '1-2' or '3'")
     p_upd.set_defaults(func=cmd_update)
+
+    p_aud = sub.add_parser(
+        "audit",
+        help="Attach an auxiliary blind-review/filter tag onto an existing node (no extra flowchart node)",
+    )
+    p_aud.add_argument("--project", required=True)
+    p_aud.add_argument("--node", required=True, help="Target node ID or bound session ID")
+    p_aud.add_argument("--verdict", required=True, choices=REVIEW_VERDICTS)
+    p_aud.add_argument("--summary", required=True, help="1-sentence plain-language blind-audit finding")
+    p_aud.add_argument("--reviewer", default="agy-blind", help="Reviewer label (e.g. agy-blind, claude-opus, codex)")
+    p_aud.add_argument("--model", help="Optional reviewer model identifier")
+    p_aud.add_argument("--session-id", help="Optional stateless auditor conversation/subagent ID")
+    p_aud.add_argument("--id", help="Optional review entry ID (defaults to rev-N)")
+    p_aud.add_argument("--replace", action="store_true", help="Replace existing review entry with same --id")
+    p_aud.set_defaults(func=cmd_audit)
 
     p_show = sub.add_parser("show", help="Display the workflow graph")
     p_show.add_argument("--project", required=True)

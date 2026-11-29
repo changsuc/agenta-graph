@@ -7,14 +7,26 @@ const nodeKinds = ["plan", "session", "merge", "milestone", "ops"] as const;
 const edgeKinds = ["flow", "fork", "merge", "ref", "ops"] as const;
 const commanderRoles = ["main", "sub"] as const;
 const commanderStatuses = ["active", "retired"] as const;
+const reviewVerdicts = ["pass", "caution", "rework", "override"] as const;
 
 export type WorkflowOrder = "chronological" | "newest";
 export type CommanderRole = typeof commanderRoles[number];
 export type CommanderStatus = typeof commanderStatuses[number];
+export type ReviewVerdict = typeof reviewVerdicts[number];
 export type PhaseRange = readonly [start: number, end: number];
 export type GraphFocus =
   | { mode: "session"; root: string; threadId: string; workflowNodeId?: string }
   | { mode: "workflow"; root: string; nodeId: string };
+
+export interface WorkflowReview {
+  id: string;
+  verdict: ReviewVerdict;
+  reviewer?: string;
+  model?: string;
+  sessionId?: string;
+  summary: string;
+  updatedAt?: number;
+}
 
 export interface WorkflowCommander {
   id: string;
@@ -41,6 +53,7 @@ export interface WorkflowNode extends Partial<ActiveTiming> {
   summary?: string;
   status?: string;
   outcome?: Outcome;
+  reviews?: WorkflowReview[];
   archived?: boolean;
   phaseCount?: number;
   updatedAt?: number;
@@ -152,11 +165,34 @@ export async function readWorkflow(root: string, warnings: string[]): Promise<Wo
       if (node.agent !== undefined && !agent) {
         warnings.push(file + ": ignored invalid agent for " + id);
       }
+      const reviews: WorkflowReview[] = [];
+      if (Array.isArray(node.reviews)) {
+        for (let idx = 0; idx < node.reviews.length; idx++) {
+          const item = record(node.reviews[idx]);
+          const verdict = reviewVerdicts.find(v => v === item.verdict);
+          const summary = nonempty(item.summary);
+          if (!verdict || !summary) {
+            warnings.push(file + ": ignored invalid review entry on " + id);
+            continue;
+          }
+          const updatedAt = timestamp(item.updated_at ?? item.updatedAt);
+          reviews.push({
+            id: nonempty(item.id) ?? ("rev-" + (idx + 1)),
+            verdict,
+            reviewer: nonempty(item.reviewer),
+            model: nonempty(item.model),
+            sessionId: nonempty(item.session_id ?? item.sessionId),
+            summary,
+            ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
+          });
+        }
+      }
       return {
         id, title: displayTitle(title) || id, kind, ...(agent ? { agent } : {}),
         ...(nonempty(node.model) ? { model: nonempty(node.model) } : {}),
         stage: nonempty(node.stage),
         sessionId: nonempty(node.session_id), phases, status: nonempty(node.status), outcome,
+        ...(reviews.length ? { reviews } : {}),
         summary: typeof node.summary === "string" && node.summary.trim() ? node.summary : undefined,
       };
     });

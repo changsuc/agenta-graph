@@ -53,8 +53,16 @@ When the user says **"继续读" / "看增量" / "它跑完了，再看看"** af
 - Pass `--from-line <N>` so only newly appended JSONL lines are parsed:
 
 ```bash
+# Standard incremental readout
 python3 ~/.gemini/config/skills/read-codex-session/scripts/read_session.py read "<target>" --from-line <N> --show-tools
+
+# Facts-first isolation (prints TURN FACTS DIGEST above [CODEX_PROSE_UNVERIFIED] boundaries)
+python3 ~/.gemini/config/skills/read-codex-session/scripts/read_session.py read "<target>" --from-line <N> --show-tools --facts-first
+
+# Facts-only isolation (omits Codex prose completely; prints touched files, commands, and data paths only)
+python3 ~/.gemini/config/skills/read-codex-session/scripts/read_session.py read "<target>" --from-line <N> --facts-only
 ```
+- For first-time panoramic audits, pass `summary --quarantine-prose` to wrap tail assistant turns inside `[CODEX_PROSE_UNVERIFIED]` boundaries so raw commands/files are weighed before Codex's narrative framing.
 
 ### 4. Targeted Slicing & Chunk Inspection (`read`)
 - **Expand specific intermediate messages spotted in the timeline** (e.g., `#18` to `#19`):

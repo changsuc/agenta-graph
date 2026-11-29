@@ -379,12 +379,22 @@ def wait_for_turn_complete(
     return False, "timeout", last_count
 
 
-def read_incremental(thread_id: str, from_line: int, show_tools: bool = True) -> str:
+def read_incremental(
+    thread_id: str,
+    from_line: int,
+    show_tools: bool = True,
+    facts_first: bool = True,
+    facts_only: bool = False,
+) -> str:
     if not os.path.isfile(READ_SESSION_SCRIPT):
         return f"(read_session.py not found at {READ_SESSION_SCRIPT})"
     cmd = ["python3", READ_SESSION_SCRIPT, "read", thread_id, "--from-line", str(from_line)]
     if show_tools:
         cmd.append("--show-tools")
+    if facts_only:
+        cmd.append("--facts-only")
+    elif facts_first:
+        cmd.append("--facts-first")
     p = subprocess.run(cmd, capture_output=True, text=True)
     return p.stdout if p.returncode == 0 else (p.stdout + "\n" + p.stderr)
 
@@ -483,7 +493,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         print("=== PENDING QUESTIONS ===")
         print(format_pending_questions(thread, pending))
         print("=== INCREMENTAL OUTPUT ===")
-        print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools))
+        print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
         return
     append_graph_event(thread["cwd"], {
         "event": "turn_done",
@@ -497,7 +507,7 @@ def cmd_send(args: argparse.Namespace) -> None:
     })
     print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
     print("=== INCREMENTAL OUTPUT ===")
-    print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools))
+    print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
     if not ok:
         sys.exit(2)
 
@@ -653,8 +663,25 @@ def cmd_mark(args: argparse.Namespace) -> None:
             ("abandon", "abandoned"): "abandoned",
         }
         wf_outcome = outcome_map.get((args.event, args.status))
-        if args.summary or wf_outcome:
-            wf_cmd = ["update", "--project", project_dir, "--id", thread["id"]]
+        if args.event == "audit" and (args.verdict or args.auditor_session or args.reviewer or args.summary):
+            verdict = args.verdict or (args.status if args.status in ("pass", "rework") else "pass")
+            aud_cmd = [
+                "audit",
+                "--project", project_dir,
+                "--node", args.workflow_node or thread["id"],
+                "--verdict", verdict,
+                "--summary", args.summary or f"Audit verdict: {verdict}",
+                "--reviewer", args.reviewer or "agy-blind",
+            ]
+            if args.auditor_model:
+                aud_cmd += ["--model", args.auditor_model]
+            if args.auditor_session:
+                aud_cmd += ["--session-id", args.auditor_session]
+            run_workflow_sync(aud_cmd)
+            if wf_outcome:
+                run_workflow_sync(["update", "--project", project_dir, "--id", args.workflow_node or thread["id"], "--outcome", wf_outcome])
+        elif args.summary or wf_outcome:
+            wf_cmd = ["update", "--project", project_dir, "--id", args.workflow_node or thread["id"]]
             if args.summary:
                 wf_cmd += ["--summary", args.summary]
             if wf_outcome:
@@ -841,7 +868,7 @@ def cmd_reply(args: argparse.Namespace) -> None:
         return
     print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
     print("=== INCREMENTAL OUTPUT ===")
-    print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools))
+    print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
     if not ok:
         sys.exit(2)
 
@@ -918,7 +945,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                         if ev_type in ("task_complete", "turn_aborted"):
                             print(f"EVENT: {ev_type} | thread={tid} | title={th['title'][:60]} | total_lines={total} (new={total - base})")
                             print("=== INCREMENTAL OUTPUT ===")
-                            print(read_incremental(tid, base + 1, show_tools=not args.no_tools))
+                            print(read_incremental(tid, base + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
                             return
     print(f"EVENT: timeout after {args.timeout}s across {len(threads)} thread(s).")
     sys.exit(2)
@@ -1082,6 +1109,7 @@ def main() -> None:
     p_send.add_argument("--auto-open", action="store_true", help="On macOS, open codex://threads/<id> if queue --resume emits a warning")
     p_send.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
     p_send.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
+    p_send.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest (files, commands, data paths) and omit Codex prose")
     p_send.add_argument("--ignore-questions", action="store_true", help="Keep waiting even if Codex emits request_user_input_async")
     p_send.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_send.set_defaults(func=cmd_send)
@@ -1117,6 +1145,11 @@ def main() -> None:
     p_mark.add_argument("--project", help="Project directory (defaults to thread CWD)")
     p_mark.add_argument("--cwd", help="Optional CWD filter")
     p_mark.add_argument("-s", "--summary", default="", help="Short audit/merge note")
+    p_mark.add_argument("--workflow-node", help="Explicit workflow node ID (defaults to bound session thread ID)")
+    p_mark.add_argument("--verdict", choices=["pass", "caution", "rework", "override"], help="Auxiliary blind-audit verdict attached to workflow node")
+    p_mark.add_argument("--reviewer", help="Auxiliary reviewer label (default: agy-blind)")
+    p_mark.add_argument("--auditor-model", help="Optional reviewer model identifier")
+    p_mark.add_argument("--auditor-session", help="Optional stateless auditor conversation/subagent ID")
     p_mark.add_argument("--workflow-merge-id", help="Logical merge node ID when recording a merge in workflow.json")
     p_mark.add_argument("--workflow-merge-title", help="Logical merge node title for workflow.json")
     p_mark.add_argument("--workflow-from", nargs="+", help="Upstream node ID(s) converging into this merge node")
@@ -1147,6 +1180,7 @@ def main() -> None:
     p_reply.add_argument("--auto-open", action="store_true", help="On macOS, open codex://threads/<id> if queue --resume warns")
     p_reply.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
     p_reply.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
+    p_reply.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest and omit Codex prose")
     p_reply.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_reply.set_defaults(func=cmd_reply)
 
@@ -1158,6 +1192,7 @@ def main() -> None:
     p_watch.add_argument("--timeout", type=int, default=3600, help="Max watch duration in seconds (default: 3600)")
     p_watch.add_argument("--ignore-call-ids", nargs="+", help="Question call_ids to ignore (e.g. already replied in follow-up queue)")
     p_watch.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
+    p_watch.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest on completion and omit Codex prose")
     p_watch.set_defaults(func=cmd_watch)
 
     p_rev = sub.add_parser("review", help="Dispatch a risk-triggered read-only Codex independent review of an Agy session or proposal")
