@@ -10,9 +10,6 @@ import { mainThread, phaseTiming, Project, Status, truncateText } from "./model"
 export interface NotifyConfig {
   enabled: boolean;
   minTurnSeconds: number;
-  macosEnabled: boolean;
-  feishuEnabled: boolean;
-  feishuConfigured: boolean;
   raw: Record<string, unknown>;
 }
 
@@ -76,25 +73,22 @@ function objectRecord(value: unknown): Record<string, unknown> {
 
 function normalized(raw: Record<string, unknown>): NotifyConfig {
   const seconds = raw.min_turn_seconds;
-  const macos = objectRecord(raw.macos);
-  const feishu = objectRecord(raw.feishu);
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : defaults.enabled,
     minTurnSeconds: typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0 ? seconds : defaults.min_turn_seconds,
-    macosEnabled: typeof macos.enabled === "boolean" ? macos.enabled : defaults.macos.enabled,
-    feishuEnabled: typeof feishu.enabled === "boolean" ? feishu.enabled : defaults.feishu.enabled,
-    feishuConfigured: typeof feishu.webhook_url === "string" && feishu.webhook_url.trim().length > 0,
     raw,
   };
 }
 
 export function notifySettingsView(config: NotifyConfig): NotifySettingsView {
+  const macos = objectRecord(config.raw.macos);
+  const feishu = objectRecord(config.raw.feishu);
   return {
     enabled: config.enabled,
     minTurnSeconds: config.minTurnSeconds,
-    macosEnabled: config.macosEnabled,
-    feishuEnabled: config.feishuEnabled,
-    feishuConfigured: config.feishuConfigured,
+    macosEnabled: typeof macos.enabled === "boolean" ? macos.enabled : defaults.macos.enabled,
+    feishuEnabled: typeof feishu.enabled === "boolean" ? feishu.enabled : defaults.feishu.enabled,
+    feishuConfigured: typeof feishu.webhook_url === "string" && feishu.webhook_url.trim().length > 0,
   };
 }
 

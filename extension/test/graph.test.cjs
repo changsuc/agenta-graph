@@ -1564,7 +1564,7 @@ test("normalizes UI settings, filters workflow badges/sections by settings, and 
   };
 
   // Default settings: hide O, show G and C, show phase range/audit/timing
-  const defaultItems = await renderWorkflowItems(workflow, { settings: defaults });
+  const defaultItems = await renderWorkflowItems(workflow, Date.now(), { settings: defaults });
   const providerLabels = items => items.map(({ control }) =>
     control.children.find(child => child.className.includes("agent-badge"))?.text ?? null);
   assert.deepEqual(providerLabels(defaultItems), [null, "G", "C"]);
@@ -1573,7 +1573,7 @@ test("normalizes UI settings, filters workflow badges/sections by settings, and 
   assert.ok(defaultItems[0].row.children.some(child => child.className === "workflow-hint"));
 
   // Custom settings: enable O, hide C, hide phase range / audit / timing
-  const customItems = await renderWorkflowItems(workflow, {
+  const customItems = await renderWorkflowItems(workflow, Date.now(), {
     settings: {
       badges: { openai: true, gemini: true, claude: false },
       workflow: { showCommanders: false, showAuditBadge: false, showPhaseRange: false, showTiming: false },
