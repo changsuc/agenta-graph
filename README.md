@@ -1,28 +1,37 @@
 # agenta-graph
 
-**agenta-graph** is a multi-agent collaboration toolkit and VS Code visualization extension for orchestrating **Antigravity (Agy / Gemini)** and **OpenAI Codex** workflows together.
+**agenta-graph** is a multi-agent collaboration toolkit and VS Code visualization extension for orchestrating **Antigravity (Agy: Gemini / Claude / GPT)** and **OpenAI Codex** workflows together.
 
 It combines:
-- A zero-native-dependency **VS Code extension** (`extension/`) providing a Git-graph style **Workflow Map** (with native Codex + Agy/Gemini nodes), **Session Graph**, **Commander** lineage tree, **Project Todos**, and live completion notifications.
-- Five **Antigravity Skills** (`skills/`) for reading, auditing, driving, and mapping both Codex Desktop sessions and Agy (Gemini) sessions.
+- A zero-native-dependency **VS Code extension** (`extension/`) providing a Git-graph style **Workflow Map** (with native Codex + Agy/Gemini/Claude nodes, single-letter `O/G/C` provider badges, auxiliary blind-audit badges, and a live toolbar **Settings** popover), **Session Graph**, **Commander** lineage tree, **Project Todos**, and live completion notifications.
+- Five **Antigravity Skills** (`skills/`) for facts-first reading, stateless blind auditing, driving, and mapping both Codex Desktop sessions and Agy (Gemini / Claude) sessions.
 - A lightweight **Codex Skill** (`codex-skills/audit-agy/`) so Codex can directly read and audit Agy sessions on demand.
 - An optional **notification hook** (`hooks/`) for macOS native alerts and Feishu webhooks.
+
+## Key Capabilities
+
+- **Heterogeneous Multi-Model Workflow Map**: Mix OpenAI Codex (`O`), Gemini (`G`), and Claude (`C`) sessions on one logical DAG (`workflow.json`) with live durations, phases, `Copy resume`, and `Send prompt`.
+- **Toolbar Settings Popover**: Toggle inline `O / G / C` provider badges (default: `O` hidden, `G` & `C` shown), Workflow clutter controls (Commander bar, blind-audit badges, `P1–P3` phase ranges, timing/timestamps), and live `~/.gemini/config/notify.json` settings without leaving the graph.
+- **Anti-Contamination & Blind-Review Gates**:
+  - `read_session.py read --facts-first` / `--facts-only` & `summary --quarantine-prose` surface touched files, executed/failed commands, and raw artifact paths before isolated Codex prose.
+  - `workflow_graph.py audit` (and `drive_codex.py mark --event audit --verdict ...`) attaches auxiliary blind-review verdicts (`pass | caution | rework | override`) directly onto existing nodes (`reviews[]`) as dashed badges + detail drawer records without adding extra flowchart nodes.
+- **Agy-to-Agy & Model Selection (`drive-agy`)**: Launch standalone resumable Agy CLI sessions (`drive_agy.py new/send --model ...`, `drive_agy.py models`, `summary`, `list -q`) or register native `invoke_subagent` conversations directly onto the Workflow Map.
 
 ## Repository Structure
 
 ```text
 agenta-graph/
 ├── extension/                  # VS Code extension source (agy-codex-graph)
-│   ├── src/                    # TypeScript extension host, loader, workflow, todo, notify
+│   ├── src/                    # Extension host, loader, workflow, settings, todo, notify
 │   ├── media/                  # Webview UI (HTML/CSS/JS)
 │   ├── scripts/                # Local Codex SQLite/rollout reader & build helpers
 │   └── test/                   # Automated unit & live-workspace tests
 ├── skills/                     # Antigravity (Agy) skills -> ~/.gemini/config/skills/
-│   ├── read-codex-session/     # Locate, summarize, slice, and incrementally read Codex rollouts
-│   ├── audit-codex/            # Critical supervisor & prompt-steering framework for Codex runs
-│   ├── drive-codex/            # Drive Codex Desktop sessions, reply to questions, and dispatch reviews
-│   ├── drive-agy/              # Launch/resume/summarize Agy (Gemini) sessions & register subagents
-│   └── workflow-graph/         # Maintain `.agy-codex/workflow.json`, `todo.json`, and Commanders
+│   ├── read-codex-session/     # Facts-first/facts-only slicing & incremental Codex readout
+│   ├── audit-codex/            # Three-way neutral supervisor & stateless blind-review protocol
+│   ├── drive-codex/            # Drive Codex Desktop sessions, reply to questions, dispatch reviews
+│   ├── drive-agy/              # Launch/resume/summarize Agy (Gemini/Claude) sessions & subagents
+│   └── workflow-graph/         # Maintain workflow.json, reviews[], todo.json, and Commanders
 ├── codex-skills/               # OpenAI Codex skills -> ~/.codex/skills/
 │   └── audit-agy/              # Plain-language independent auditor for Agy (Gemini) sessions
 ├── hooks/
@@ -44,7 +53,7 @@ chmod +x scripts/install.sh
 ```
 
 ### 2. Configure Notifications (Optional)
-Copy `hooks/notify.example.json` to `~/.gemini/config/notify.json` and customize `macos` / `feishu` settings. Never commit your personal `~/.gemini/config/notify.json`.
+Copy `hooks/notify.example.json` to `~/.gemini/config/notify.json` and customize `macos` / `feishu` settings (or adjust toggles directly from the extension's toolbar Settings popover). Never commit your personal `~/.gemini/config/notify.json`.
 
 ### 3. Develop & Test the Extension
 ```bash

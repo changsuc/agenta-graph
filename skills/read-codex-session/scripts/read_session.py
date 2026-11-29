@@ -28,9 +28,9 @@ FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 JS_EXEC_CMD_RE = re.compile(r'exec_command\(\s*\{\s*cmd\s*:\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', re.DOTALL)
 JS_WRITE_STDIN_RE = re.compile(r'write_stdin\(\s*\{[^}]*?chars\s*:\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', re.DOTALL)
 ARTIFACT_PATH_RE = re.compile(
-    r"(?:(?:/|\./|\.\./)[^\s`\"'()<>|;,]+?\.(?:csv|tsv|json|jsonl|extxyz|xyz|md|log|txt|py|sh|yaml|yml|toml|out|err)"
+    r"(?:(?:/|\./|\.\./)[^\s`\"'()<>|;,]+?\.(?:jsonl|json|csv|tsv|extxyz|xyz|md|log|txt|py|sh|yaml|yml|toml|out|err)(?![A-Za-z0-9_.-])"
     r"|(?:/|\./)[^\s`\"'()<>|;,]*?SHA256SUMS\b"
-    r"|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.(?:csv|tsv|json|jsonl|extxyz|xyz|md)\b)"
+    r"|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.(?:jsonl|json|csv|tsv|extxyz|xyz|md)(?![A-Za-z0-9_.-]))"
 )
 
 # Safe single-call budget (~32 KB) so Antigravity's 46 KB tool output limit never blindly cuts the middle
@@ -691,8 +691,10 @@ def _extract_artifact_paths(data: RolloutData, messages: list[MessageEvent | Non
         if not text:
             return
         for m in ARTIFACT_PATH_RE.finditer(text):
+            if m.start() > 0 and text[m.start() - 1] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.$:/":
+                continue
             raw = m.group(0).rstrip(".,:;!?])}>")
-            if len(raw) < 6 or raw.startswith("http") or any(ch in raw for ch in "*{}?$"):
+            if len(raw) < 6 or raw.startswith(("http", "//")) or "://" in raw or any(ch in raw for ch in "*{}?$"):
                 continue
             if raw.startswith("/") and raw.count("/") < 2:
                 continue
