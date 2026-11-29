@@ -566,3 +566,103 @@ button:disabled { opacity: .6; cursor: default; }
 @media (max-width: 680px) {
   #query { margin-inline-start: 0; }
 }
+
+#settings-toggle[aria-expanded="true"] {
+  background: var(--vscode-toolbar-activeBackground, var(--vscode-list-inactiveSelectionBackground));
+  color: var(--vscode-editor-foreground);
+}
+.settings-popover {
+  position: fixed;
+  top: 44px;
+  right: 12px;
+  z-index: 40;
+  width: 292px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 58px);
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-widget-border, var(--border));
+  background: var(--vscode-editorWidget-background, var(--surface));
+  color: var(--vscode-editor-foreground);
+  box-shadow: 0 8px 24px var(--vscode-widget-shadow, rgba(0, 0, 0, .32));
+}
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border);
+}
+.settings-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.settings-check input {
+  margin: 0;
+  accent-color: var(--vscode-focusBorder);
+  cursor: pointer;
+}
+.settings-check > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-number {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.settings-number input {
+  width: 68px;
+  height: 24px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--vscode-input-border, var(--border));
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.settings-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.settings-inline-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+.settings-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+}
+.settings-footer .plain {
+  font-size: 12px;
+  color: var(--vscode-textLink-foreground);
+  padding: 3px 6px;
+}

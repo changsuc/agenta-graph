@@ -10,8 +10,9 @@ const { layoutProject } = require("../out/layout");
 const { displayTitle, firstSentence } = require("../out/model");
 const { readAgyTranscript, readRollout } = require("../out/telemetry");
 const { bindWorkflow, enrichCommanders, findWorkflowNodeLine, inferWorkflow, layoutWorkflow, readWorkflow, resolveGraphFocus } = require("../out/workflow");
-const { deliverExternalNotification, detectSessionTransitions, readNotifyConfig, sessionStatuses, setNotifyEnabled, unreadKey } = require("../out/notify");
+const { deliverExternalNotification, detectSessionTransitions, notifySettingsView, readNotifyConfig, sessionStatuses, setNotifyEnabled, unreadKey, updateNotifyConfig } = require("../out/notify");
 const { closeManagedProject, normalizeManagedProjects, openManagedProject, resolveActiveRoots } = require("../out/projects");
+const { defaultUiSettings, mergeUiSettings, normalizeUiSettings } = require("../out/settings");
 const { addTodo, deleteTodo, readTodos, sortTodos, toggleTodoDone, updateTodo } = require("../out/todo");
 
 const script = resolve(__dirname, "../scripts/dump_codex_state.py");
@@ -1531,4 +1532,86 @@ test("parses auxiliary blind-audit reviews on workflow nodes without adding stan
   assert.equal(badge.verdict, "caution");
   assert.equal(badge.label, "! caution");
   assert.match(badge.title, /agy-blind/);
+});
+
+test("normalizes UI settings, filters workflow badges/sections by settings, and safely updates notify.json", async t => {
+  const defaults = defaultUiSettings();
+  assert.deepEqual(defaults.badges, { openai: false, gemini: true, claude: true });
+  assert.deepEqual(defaults.workflow, {
+    showCommanders: true,
+    showAuditBadge: true,
+    showPhaseRange: true,
+    showTiming: true,
+  });
+  const merged = mergeUiSettings(normalizeUiSettings({ badges: { openai: "bad" } }), {
+    badges: { openai: true },
+    workflow: { showTiming: false },
+  });
+  assert.equal(merged.badges.openai, true);
+  assert.equal(merged.badges.gemini, true);
+  assert.equal(merged.workflow.showTiming, false);
+  assert.equal(merged.workflow.showCommanders, true);
+
+  const workflow = {
+    source: "explicit",
+    edges: [],
+    commanders: [{ id: "cmd-1", title: "Main", role: "main", status: "active", manages: ["n-codex"] }],
+    nodes: [
+      { id: "n-codex", kind: "session", title: "Codex run", sessionId: "codex-1", phases: [1, 2], activeMs: 30_000, reviews: [{ id: "r1", verdict: "pass", summary: "ok" }] },
+      { id: "n-gemini", kind: "session", agent: "agy", model: "gemini-4-neon-medium", title: "Gemini run", sessionId: "agy-g" },
+      { id: "n-claude", kind: "session", agent: "agy", model: "claude-opus-5-5-medium", title: "Claude run", sessionId: "agy-c" },
+    ],
+  };
+
+  // Default settings: hide O, show G and C, show phase range/audit/timing
+  const defaultItems = await renderWorkflowItems(workflow, { settings: defaults });
+  const providerLabels = items => items.map(({ control }) =>
+    control.children.find(child => child.className.includes("agent-badge"))?.text ?? null);
+  assert.deepEqual(providerLabels(defaultItems), [null, "G", "C"]);
+  assert.ok(defaultItems[0].control.children.some(child => child.className === "badge workflow-phase-range"));
+  assert.ok(defaultItems[0].control.children.some(child => child.className.includes("audit-badge")));
+  assert.ok(defaultItems[0].row.children.some(child => child.className === "workflow-hint"));
+
+  // Custom settings: enable O, hide C, hide phase range / audit / timing
+  const customItems = await renderWorkflowItems(workflow, {
+    settings: {
+      badges: { openai: true, gemini: true, claude: false },
+      workflow: { showCommanders: false, showAuditBadge: false, showPhaseRange: false, showTiming: false },
+    },
+  });
+  assert.deepEqual(providerLabels(customItems), ["O", "G", null]);
+  assert.equal(customItems[0].control.children.some(child => child.className === "badge workflow-phase-range"), false);
+  assert.equal(customItems[0].control.children.some(child => child.className.includes("audit-badge")), false);
+  assert.equal(customItems[0].row.children.some(child => child.className === "workflow-hint"), false);
+
+  // Notify config update preserves webhook secret & unknown fields without leaking them in view
+  const dir = await mkdtemp(join(tmpdir(), "agy-codex-notify-set-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "notify.json");
+  await writeFile(file, JSON.stringify({
+    enabled: true,
+    min_turn_seconds: 20,
+    custom_key: "keep-me",
+    macos: { enabled: true, sound: "Ping" },
+    feishu: { enabled: false, webhook_url: "https://example.invalid/hook", secret: "top-secret" },
+  }, null, 2), "utf8");
+
+  const updated = updateNotifyConfig({ enabled: false, minTurnSeconds: 45, macosEnabled: false, feishuEnabled: true }, file);
+  const view = notifySettingsView(updated);
+  assert.deepEqual(view, {
+    enabled: false,
+    minTurnSeconds: 45,
+    macosEnabled: false,
+    feishuEnabled: true,
+    feishuConfigured: true,
+  });
+  assert.equal("webhook_url" in view, false);
+  assert.equal("secret" in view, false);
+
+  const rawSaved = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(rawSaved.custom_key, "keep-me");
+  assert.equal(rawSaved.macos.sound, "Ping");
+  assert.equal(rawSaved.feishu.webhook_url, "https://example.invalid/hook");
+  assert.equal(rawSaved.feishu.secret, "top-secret");
+  assert.equal(rawSaved.min_turn_seconds, 45);
 });

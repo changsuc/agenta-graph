@@ -12,6 +12,23 @@ const notice = document.querySelector("#notice");
 const search = document.querySelector("#query");
 const refresh = document.querySelector("#refresh");
 const notifyToggle = document.querySelector("#notify-toggle");
+const settingsToggle = document.querySelector("#settings-toggle");
+const settingsPopover = document.querySelector("#settings-popover");
+const settingsClose = document.querySelector("#settings-close");
+const setBadgeOpenai = document.querySelector("#set-badge-openai");
+const setBadgeGemini = document.querySelector("#set-badge-gemini");
+const setBadgeClaude = document.querySelector("#set-badge-claude");
+const setWfCommanders = document.querySelector("#set-wf-commanders");
+const setWfAudit = document.querySelector("#set-wf-audit");
+const setWfPhaseRange = document.querySelector("#set-wf-phase-range");
+const setWfTiming = document.querySelector("#set-wf-timing");
+const setNotifyEnabled = document.querySelector("#set-notify-enabled");
+const setNotifyMinSec = document.querySelector("#set-notify-min-sec");
+const setNotifyMacos = document.querySelector("#set-notify-macos");
+const setNotifyFeishu = document.querySelector("#set-notify-feishu");
+const setNotifyFeishuHint = document.querySelector("#set-notify-feishu-hint");
+const settingsOpenNotify = document.querySelector("#settings-open-notify");
+const settingsReset = document.querySelector("#settings-reset");
 const workspace = document.querySelector("#workspace");
 const all = document.querySelector("#all");
 const openProjectBtn = document.querySelector("#open-project");
@@ -43,6 +60,18 @@ let workflowQuery = "";
 let todoQuery = "";
 let todoFilter = ["open", "all", "done"].includes(saved.todoFilter) ? saved.todoFilter : "open";
 let lastTodoProjects = [];
+let lastWorkflowProjects = [];
+let uiSettings = {
+  badges: { openai: false, gemini: true, claude: true },
+  workflow: { showCommanders: true, showAuditBadge: true, showPhaseRange: true, showTiming: true },
+};
+let notifySettings = {
+  enabled: true,
+  minTurnSeconds: 20,
+  macosEnabled: true,
+  feishuEnabled: false,
+  feishuConfigured: false,
+};
 let activeWorkflow = saved.activeWorkflow === true;
 let durationTimer;
 let runningDurations = [];
@@ -507,6 +536,7 @@ function renderWorkflowProject(project, showSource) {
     {
       collapsed: collapsedProjects.has(project.root),
       unread: unreadKeys,
+      settings: uiSettings,
       actions: projectHeaderActions(project),
       showRetiredCommanders: expandedRetiredCommanders.has(project.root),
       onSelectCommander: id => selectCommander(project, id),
@@ -1340,6 +1370,9 @@ window.addEventListener("message", ({ data }) => {
     saveViewOptions();
     const projects = data.projects;
     setNotifyButton(notifyToggle, data.notifyEnabled);
+    if (data.uiSettings) uiSettings = data.uiSettings;
+    if (data.notifySettings) notifySettings = data.notifySettings;
+    syncSettingsPanel();
     unreadKeys.clear();
     if (Array.isArray(data.unreadKeys)) {
       for (const item of data.unreadKeys) unreadKeys.add(item);
@@ -1350,6 +1383,7 @@ window.addEventListener("message", ({ data }) => {
       lastTodoProjects = projects;
       rerenderTodoView();
     } else {
+      if (data.mode === "workflow") lastWorkflowProjects = projects;
       timeline.replaceChildren(...projects.map(project =>
         data.mode === "workflow" ? renderWorkflowProject(project, project.workflow.source !== "explicit") : renderProject(project)));
       if (data.mode === "workflow") applyWorkflowFocus();
@@ -1385,9 +1419,22 @@ window.addEventListener("message", ({ data }) => {
     }
   } else if (data.type === "notifyState") {
     setNotifyButton(notifyToggle, data.notifyEnabled);
+    if (data.notifySettings) notifySettings = data.notifySettings;
+    else notifySettings = { ...notifySettings, enabled: Boolean(data.notifyEnabled) };
+    syncSettingsPanel();
     unreadKeys.clear();
     for (const item of data.unreadKeys) unreadKeys.add(item);
     removeReadDots();
+  } else if (data.type === "settingsState") {
+    if (data.uiSettings) {
+      uiSettings = data.uiSettings;
+      rerenderWorkflowWithSettings();
+    }
+    if (data.notifySettings) {
+      notifySettings = data.notifySettings;
+      setNotifyButton(notifyToggle, notifySettings.enabled);
+    }
+    syncSettingsPanel();
   } else if (data.type === "copiedResume") {
     const copy = details.querySelector(".copy-resume");
     if (copy?.dataset.threadId === data.threadId && selectedControl?.project.root === data.root) copy.textContent = "Copied";
@@ -1396,6 +1443,9 @@ window.addEventListener("message", ({ data }) => {
       preferredWidth = data.drawerWidth;
       applyDrawerWidth();
     }
+    if (data.uiSettings) uiSettings = data.uiSettings;
+    if (data.notifySettings) notifySettings = data.notifySettings;
+    syncSettingsPanel();
   } else if (data.type === "loading") {
     if (data.focus?.root) collapsedProjects.delete(data.focus.root);
     controls.clear();
@@ -1472,7 +1522,94 @@ document.addEventListener("keydown", event => {
   if (event.target instanceof Element && event.target.closest("input, textarea, [contenteditable]")) return;
   if (moveSelection(event.key === "ArrowDown" ? 1 : -1)) event.preventDefault();
 });
+function syncSettingsPanel() {
+  setBadgeOpenai.checked = Boolean(uiSettings.badges?.openai);
+  setBadgeGemini.checked = Boolean(uiSettings.badges?.gemini);
+  setBadgeClaude.checked = Boolean(uiSettings.badges?.claude);
+  setWfCommanders.checked = Boolean(uiSettings.workflow?.showCommanders);
+  setWfAudit.checked = Boolean(uiSettings.workflow?.showAuditBadge);
+  setWfPhaseRange.checked = Boolean(uiSettings.workflow?.showPhaseRange);
+  setWfTiming.checked = Boolean(uiSettings.workflow?.showTiming);
+  setNotifyEnabled.checked = Boolean(notifySettings.enabled);
+  if (document.activeElement !== setNotifyMinSec) {
+    setNotifyMinSec.value = String(notifySettings.minTurnSeconds ?? 20);
+  }
+  setNotifyMacos.checked = Boolean(notifySettings.macosEnabled);
+  setNotifyFeishu.checked = Boolean(notifySettings.feishuEnabled);
+  setNotifyFeishuHint.textContent = notifySettings.feishuConfigured ? "" : "(未配置 webhook)";
+}
+
+function setSettingsOpen(open) {
+  settingsPopover.hidden = !open;
+  settingsToggle.setAttribute("aria-expanded", String(open));
+  if (open) syncSettingsPanel();
+}
+
+function rerenderWorkflowWithSettings() {
+  if (viewOptions.mode !== "workflow" || !lastWorkflowProjects.length) return;
+  const prevTop = timeline.scrollTop;
+  const prevLeft = timeline.scrollLeft;
+  controls.clear();
+  timeline.replaceChildren(...lastWorkflowProjects.map(project =>
+    renderWorkflowProject(project, project.workflow.source !== "explicit")));
+  applyWorkflowFocus();
+  updateSelection();
+  timeline.scrollTop = prevTop;
+  timeline.scrollLeft = prevLeft;
+}
+
+function patchUiSettings(patch) {
+  uiSettings = {
+    badges: { ...uiSettings.badges, ...(patch.badges ?? {}) },
+    workflow: { ...uiSettings.workflow, ...(patch.workflow ?? {}) },
+  };
+  rerenderWorkflowWithSettings();
+  vscode.postMessage({ type: "updateUiSettings", patch });
+}
+
+function patchNotifySettings(patch) {
+  notifySettings = { ...notifySettings, ...patch };
+  if (typeof patch.enabled === "boolean") setNotifyButton(notifyToggle, patch.enabled);
+  vscode.postMessage({ type: "updateNotifySettings", patch });
+}
+
+settingsToggle.addEventListener("click", event => {
+  event.stopPropagation();
+  setSettingsOpen(settingsPopover.hidden);
+});
+settingsClose.addEventListener("click", () => setSettingsOpen(false));
+document.addEventListener("click", event => {
+  if (settingsPopover.hidden) return;
+  if (event.target instanceof Node && (settingsPopover.contains(event.target) || settingsToggle.contains(event.target))) return;
+  setSettingsOpen(false);
+});
+setBadgeOpenai.addEventListener("change", () => patchUiSettings({ badges: { openai: setBadgeOpenai.checked } }));
+setBadgeGemini.addEventListener("change", () => patchUiSettings({ badges: { gemini: setBadgeGemini.checked } }));
+setBadgeClaude.addEventListener("change", () => patchUiSettings({ badges: { claude: setBadgeClaude.checked } }));
+setWfCommanders.addEventListener("change", () => patchUiSettings({ workflow: { showCommanders: setWfCommanders.checked } }));
+setWfAudit.addEventListener("change", () => patchUiSettings({ workflow: { showAuditBadge: setWfAudit.checked } }));
+setWfPhaseRange.addEventListener("change", () => patchUiSettings({ workflow: { showPhaseRange: setWfPhaseRange.checked } }));
+setWfTiming.addEventListener("change", () => patchUiSettings({ workflow: { showTiming: setWfTiming.checked } }));
+setNotifyEnabled.addEventListener("change", () => patchNotifySettings({ enabled: setNotifyEnabled.checked }));
+setNotifyMinSec.addEventListener("change", () => {
+  const val = Math.max(0, Math.min(3600, Math.round(Number(setNotifyMinSec.value) || 0)));
+  setNotifyMinSec.value = String(val);
+  patchNotifySettings({ minTurnSeconds: val });
+});
+setNotifyMacos.addEventListener("change", () => patchNotifySettings({ macosEnabled: setNotifyMacos.checked }));
+setNotifyFeishu.addEventListener("change", () => patchNotifySettings({ feishuEnabled: setNotifyFeishu.checked }));
+settingsOpenNotify.addEventListener("click", () => {
+  setSettingsOpen(false);
+  vscode.postMessage({ type: "openNotifyConfig" });
+});
+settingsReset.addEventListener("click", () => vscode.postMessage({ type: "resetUiSettings" }));
+
 document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !settingsPopover.hidden) {
+    setSettingsOpen(false);
+    settingsToggle.focus();
+    return;
+  }
   if (event.key === "Escape" && selectedControl && document.activeElement !== search) {
     closeDetails(selectedControl.control);
   }

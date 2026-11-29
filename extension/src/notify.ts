@@ -10,7 +10,25 @@ import { mainThread, phaseTiming, Project, Status, truncateText } from "./model"
 export interface NotifyConfig {
   enabled: boolean;
   minTurnSeconds: number;
+  macosEnabled: boolean;
+  feishuEnabled: boolean;
+  feishuConfigured: boolean;
   raw: Record<string, unknown>;
+}
+
+export interface NotifySettingsView {
+  enabled: boolean;
+  minTurnSeconds: number;
+  macosEnabled: boolean;
+  feishuEnabled: boolean;
+  feishuConfigured: boolean;
+}
+
+export interface NotifyConfigPatch {
+  enabled?: boolean;
+  minTurnSeconds?: number;
+  macosEnabled?: boolean;
+  feishuEnabled?: boolean;
 }
 
 export interface SessionTransition {
@@ -52,12 +70,31 @@ function readRawConfig(file: string): Record<string, unknown> {
   }
 }
 
+function objectRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
 function normalized(raw: Record<string, unknown>): NotifyConfig {
   const seconds = raw.min_turn_seconds;
+  const macos = objectRecord(raw.macos);
+  const feishu = objectRecord(raw.feishu);
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : defaults.enabled,
     minTurnSeconds: typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0 ? seconds : defaults.min_turn_seconds,
+    macosEnabled: typeof macos.enabled === "boolean" ? macos.enabled : defaults.macos.enabled,
+    feishuEnabled: typeof feishu.enabled === "boolean" ? feishu.enabled : defaults.feishu.enabled,
+    feishuConfigured: typeof feishu.webhook_url === "string" && feishu.webhook_url.trim().length > 0,
     raw,
+  };
+}
+
+export function notifySettingsView(config: NotifyConfig): NotifySettingsView {
+  return {
+    enabled: config.enabled,
+    minTurnSeconds: config.minTurnSeconds,
+    macosEnabled: config.macosEnabled,
+    feishuEnabled: config.feishuEnabled,
+    feishuConfigured: config.feishuConfigured,
   };
 }
 
@@ -69,7 +106,7 @@ export function readNotifyConfig(file = defaultNotifyConfigPath): NotifyConfig {
   }
 }
 
-export function setNotifyEnabled(enabled: boolean, file = defaultNotifyConfigPath): NotifyConfig {
+export function updateNotifyConfig(patch: NotifyConfigPatch, file = defaultNotifyConfigPath): NotifyConfig {
   let target = file;
   let mode = 0o600;
   try {
@@ -78,7 +115,20 @@ export function setNotifyEnabled(enabled: boolean, file = defaultNotifyConfigPat
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const next = { ...readRawConfig(target), enabled };
+  const current = readRawConfig(target);
+  const next: Record<string, unknown> = { ...current };
+  if (typeof patch.enabled === "boolean") {
+    next.enabled = patch.enabled;
+  }
+  if (typeof patch.minTurnSeconds === "number" && Number.isFinite(patch.minTurnSeconds) && patch.minTurnSeconds >= 0) {
+    next.min_turn_seconds = Math.round(patch.minTurnSeconds);
+  }
+  if (typeof patch.macosEnabled === "boolean") {
+    next.macos = { ...defaults.macos, ...objectRecord(current.macos), enabled: patch.macosEnabled };
+  }
+  if (typeof patch.feishuEnabled === "boolean") {
+    next.feishu = { ...defaults.feishu, ...objectRecord(current.feishu), enabled: patch.feishuEnabled };
+  }
   mkdirSync(dirname(target), { recursive: true });
   const temp = join(dirname(target), "." + basename(target) + "." + randomUUID() + ".tmp");
   try {
@@ -88,6 +138,10 @@ export function setNotifyEnabled(enabled: boolean, file = defaultNotifyConfigPat
     rmSync(temp, { force: true });
   }
   return normalized(next);
+}
+
+export function setNotifyEnabled(enabled: boolean, file = defaultNotifyConfigPath): NotifyConfig {
+  return updateNotifyConfig({ enabled }, file);
 }
 
 function* observedSessions(projects: readonly Project[]) {

@@ -199,6 +199,18 @@ function renderCommanders(project, { element, svg, button, timeLabel, countLabel
 
 export function renderWorkflow(project, { element, svg, button, statusLabel, outcomeLabel, timeLabel, countLabel, durationLabel, createUnreadDot }, select, showSource, options = {}) {
   const { workflow, layout } = project;
+  const settings = options.settings ?? {};
+  const badgePrefs = {
+    openai: settings.badges?.openai ?? false,
+    gemini: settings.badges?.gemini ?? true,
+    claude: settings.badges?.claude ?? true,
+  };
+  const wfPrefs = {
+    showCommanders: settings.workflow?.showCommanders ?? true,
+    showAuditBadge: settings.workflow?.showAuditBadge ?? true,
+    showPhaseRange: settings.workflow?.showPhaseRange ?? true,
+    showTiming: settings.workflow?.showTiming ?? true,
+  };
   const collapsed = Boolean(options.collapsed);
   const section = element("section", "project workflow-project" + (collapsed ? " collapsed" : ""));
   const heading = element("header", "workflow-heading project-header-bar");
@@ -223,7 +235,9 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
   if (options.actions) heading.append(options.actions);
   section.append(heading);
 
-  const { block: commanderBlock, commanderItems } = renderCommanders(project, { element, svg, button, timeLabel, countLabel }, options);
+  const { block: commanderBlock, commanderItems } = wfPrefs.showCommanders
+    ? renderCommanders(project, { element, svg, button, timeLabel, countLabel }, options)
+    : { block: undefined, commanderItems: [] };
   if (commanderBlock) section.append(commanderBlock);
 
   const items = [];
@@ -264,7 +278,7 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
     title.title = updated?.title ? node.title + "\n" + updated.title : node.title;
     if (stage) control.append(element("span", "badge workflow-stage", stage));
     const provider = providerBadgeInfo(node);
-    if (provider) {
+    if (provider && badgePrefs[provider.family] !== false) {
       const agentBadge = element("span", "badge agent-badge agent-family-" + provider.family, provider.label);
       agentBadge.title = provider.title;
       control.append(agentBadge);
@@ -273,7 +287,7 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
       control.append(createUnreadDot(element));
     }
     control.append(title);
-    const range = phaseRangeLabel(node.phases);
+    const range = wfPrefs.showPhaseRange ? phaseRangeLabel(node.phases) : undefined;
     if (range) {
       const rangeBadge = element("span", "badge workflow-phase-range", range);
       rangeBadge.title = "绑定该会话的 Phase 区间：" + range;
@@ -283,7 +297,7 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
       control.append(statusLabel(node.status));
     }
     if (node.outcome) control.append(outcomeLabel(node.outcome));
-    const audit = auditBadgeInfo(node.reviews);
+    const audit = wfPrefs.showAuditBadge ? auditBadgeInfo(node.reviews) : undefined;
     if (audit) {
       const auditEl = element("span", "badge audit-badge verdict-" + audit.verdict, audit.label);
       auditEl.title = audit.title;
@@ -307,14 +321,16 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
       ops.setAttribute("aria-label", "Show " + node.opsIds.length + " ops for " + node.title);
       row.append(ops);
     }
-    const hint = element("span", "workflow-hint");
-    if (node.activeMs !== undefined) {
-      const duration = durationLabel(node);
-      duration.title = "Active time";
-      hint.append(duration);
+    if (wfPrefs.showTiming) {
+      const hint = element("span", "workflow-hint");
+      if (node.activeMs !== undefined) {
+        const duration = durationLabel(node);
+        duration.title = "Active time";
+        hint.append(duration);
+      }
+      if (updated?.title) hint.append(updated);
+      if (hint.childElementCount) row.append(hint);
     }
-    if (updated?.title) hint.append(updated);
-    if (hint.childElementCount) row.append(hint);
 
     const dot = drawNode(svg, node);
     dot.addEventListener("click", () => select(node.id));

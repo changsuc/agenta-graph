@@ -6,8 +6,9 @@ import { agyResumeCommand, queuePrompt, resumeCommand, sendAgyPrompt, threadDeep
 import { appendDisposition, GraphLoader } from "./loader";
 import { layoutProject, sessionForView } from "./layout";
 import { GraphData, isDisposition, mainThread, Project, Session, Status } from "./model";
-import { deliverExternalNotification, detectSessionTransitions, readNotifyConfig, SessionTransition, sessionStatuses, setNotifyEnabled, unreadKey } from "./notify";
+import { defaultNotifyConfigPath, deliverExternalNotification, detectSessionTransitions, notifySettingsView, readNotifyConfig, SessionTransition, sessionStatuses, setNotifyEnabled, unreadKey, updateNotifyConfig } from "./notify";
 import { closeManagedProject, ManagedProjectsState, normalizeManagedProjects, openManagedProject, renameManagedProject, resolveActiveRoots } from "./projects";
+import { defaultUiSettings, mergeUiSettings, normalizeUiSettings, UiSettings } from "./settings";
 import { object } from "./telemetry";
 import { addTodo, deleteTodo, isTodoPriority, isTodoStatus, sortTodos, TodoItem, toggleTodoDone, updateTodo } from "./todo";
 import { findWorkflowNodeLine, GraphFocus, layoutWorkflow, resolveGraphFocus, WorkflowOrder } from "./workflow";
@@ -20,6 +21,7 @@ const addTodoCommand = "agyCodexGraph.addTodo";
 const toggleTodoCommand = "agyCodexGraph.toggleTodo";
 const drawerWidthKey = "sessionGraph.drawerWidth";
 const managedProjectsKey = "sessionGraph.managedProjects";
+const uiSettingsKey = "sessionGraph.uiSettings";
 
 type SidebarNode =
   | { kind: "open" }
@@ -214,6 +216,7 @@ export function activate(context: vscode.ExtensionContext): void {
   let notifyEnabled = readNotifyConfig().enabled;
 
   let managedProjects: ManagedProjectsState = normalizeManagedProjects(context.globalState.get(managedProjectsKey));
+  let uiSettings: UiSettings = normalizeUiSettings(context.globalState.get(uiSettingsKey));
   const workspaceRoots = () => (vscode.workspace.workspaceFolders ?? [])
     .filter(folder => folder.uri.scheme === "file")
     .map(folder => folder.uri.fsPath);
@@ -273,7 +276,15 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   function postNotifyState(): void {
-    post({ type: "notifyState", notifyEnabled, unreadKeys: [...unreadThreads] });
+    const config = readNotifyConfig();
+    notifyEnabled = config.enabled;
+    post({ type: "notifyState", notifyEnabled, notifySettings: notifySettingsView(config), unreadKeys: [...unreadThreads] });
+  }
+
+  function postSettingsState(): void {
+    const config = readNotifyConfig();
+    notifyEnabled = config.enabled;
+    post({ type: "settingsState", uiSettings, notifySettings: notifySettingsView(config) });
   }
 
   function markRead(root: string, threadId: string): void {
@@ -364,7 +375,7 @@ export function activate(context: vscode.ExtensionContext): void {
     });
     post({
       type: "graph", projects, warnings: snapshot.warnings, focus, allProjects, query, mode, showArchived, order,
-      notifyEnabled, unreadKeys: [...unreadThreads],
+      notifyEnabled, notifySettings: notifySettingsView(readNotifyConfig()), uiSettings, unreadKeys: [...unreadThreads],
     });
     focus = undefined;
   }
@@ -458,7 +469,12 @@ export function activate(context: vscode.ExtensionContext): void {
       ready = true;
       applyViewOptions(message);
       notifyEnabled = readNotifyConfig().enabled;
-      post({ type: "preferences", drawerWidth: context.globalState.get<number>(drawerWidthKey) });
+      post({
+        type: "preferences",
+        drawerWidth: context.globalState.get<number>(drawerWidthKey),
+        uiSettings,
+        notifySettings: notifySettingsView(readNotifyConfig()),
+      });
       showGraph();
       void refresh();
     } else if (message.type === "viewOptions") {
@@ -549,6 +565,61 @@ export function activate(context: vscode.ExtensionContext): void {
         postNotifyState();
       } catch (error) {
         void vscode.window.showErrorMessage("Could not update notification settings. " + (error instanceof Error ? error.message : String(error)));
+      }
+    } else if (message.type === "updateUiSettings") {
+      const rawPatch = object(message.patch);
+      const badges = object(rawPatch.badges);
+      const workflow = object(rawPatch.workflow);
+      uiSettings = mergeUiSettings(uiSettings, {
+        badges: {
+          openai: typeof badges.openai === "boolean" ? badges.openai : undefined,
+          gemini: typeof badges.gemini === "boolean" ? badges.gemini : undefined,
+          claude: typeof badges.claude === "boolean" ? badges.claude : undefined,
+        },
+        workflow: {
+          showCommanders: typeof workflow.showCommanders === "boolean" ? workflow.showCommanders : undefined,
+          showAuditBadge: typeof workflow.showAuditBadge === "boolean" ? workflow.showAuditBadge : undefined,
+          showPhaseRange: typeof workflow.showPhaseRange === "boolean" ? workflow.showPhaseRange : undefined,
+          showTiming: typeof workflow.showTiming === "boolean" ? workflow.showTiming : undefined,
+        },
+      });
+      await context.globalState.update(uiSettingsKey, uiSettings);
+      postSettingsState();
+    } else if (message.type === "resetUiSettings") {
+      uiSettings = defaultUiSettings();
+      await context.globalState.update(uiSettingsKey, uiSettings);
+      postSettingsState();
+    } else if (message.type === "updateNotifySettings") {
+      const rawPatch = object(message.patch);
+      try {
+        const updated = updateNotifyConfig({
+          enabled: typeof rawPatch.enabled === "boolean" ? rawPatch.enabled : undefined,
+          minTurnSeconds: typeof rawPatch.minTurnSeconds === "number" ? rawPatch.minTurnSeconds : undefined,
+          macosEnabled: typeof rawPatch.macosEnabled === "boolean" ? rawPatch.macosEnabled : undefined,
+          feishuEnabled: typeof rawPatch.feishuEnabled === "boolean" ? rawPatch.feishuEnabled : undefined,
+        });
+        notifyEnabled = updated.enabled;
+        postNotifyState();
+        postSettingsState();
+      } catch (error) {
+        void vscode.window.showErrorMessage("Could not update notification settings. " + (error instanceof Error ? error.message : String(error)));
+        postSettingsState();
+      }
+    } else if (message.type === "openNotifyConfig") {
+      try {
+        try {
+          await stat(defaultNotifyConfigPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            updateNotifyConfig({});
+          } else {
+            throw error;
+          }
+        }
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.file(defaultNotifyConfigPath));
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside, preview: false });
+      } catch (error) {
+        void vscode.window.showErrorMessage("Could not open notify.json. " + (error instanceof Error ? error.message : String(error)));
       }
     } else if (message.type === "markRead" && typeof message.root === "string" && typeof message.threadId === "string") {
       markRead(message.root, message.threadId);
