@@ -40,6 +40,102 @@ DEFAULT_CODEX_CANDIDATES = [
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
 ]
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+THINKING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+CODEX_CONFIG_PATH = os.path.expanduser("~/.codex/config.toml")
+CODEX_MODELS_CACHE_PATHS = [
+    os.path.expanduser("~/.codex/models_cache.codex_work_desktop.json"),
+    os.path.expanduser("~/.codex/models_cache.json"),
+]
+
+
+def read_codex_defaults() -> Dict[str, str]:
+    """Read top-level default model and model_reasoning_effort from ~/.codex/config.toml."""
+    defaults: Dict[str, str] = {}
+    if not os.path.isfile(CODEX_CONFIG_PATH):
+        return defaults
+    try:
+        with open(CODEX_CONFIG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    break
+                m = re.match(r'^(model|model_reasoning_effort)\s*=\s*"([^"]*)"', line)
+                if m:
+                    defaults[m.group(1)] = m.group(2)
+    except Exception:
+        pass
+    return defaults
+
+
+def read_available_models() -> List[Dict]:
+    """Load cached Codex models and supported reasoning levels from ~/.codex/models_cache*.json."""
+    for path in CODEX_MODELS_CACHE_PATHS:
+        if not os.path.isfile(path):
+            continue
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        models = data.get("models") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        out: List[Dict] = []
+        for item in models or []:
+            if not isinstance(item, dict):
+                continue
+            slug = item.get("slug") or item.get("id") or item.get("model") or ""
+            if not slug:
+                continue
+            levels = item.get("supported_reasoning_levels") or item.get("reasoning_efforts") or []
+            efforts = [
+                lv.get("effort") if isinstance(lv, dict) else str(lv)
+                for lv in levels
+                if (lv.get("effort") if isinstance(lv, dict) else lv)
+            ]
+            out.append({
+                "slug": str(slug),
+                "display_name": str(item.get("display_name") or item.get("name") or slug),
+                "efforts": efforts,
+                "context_window": item.get("context_window"),
+            })
+        if out:
+            return out
+    return []
+
+
+def extract_thread_model_effort(rollout_path: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extract the latest model and reasoning effort from a rollout's turn_context events."""
+    if not rollout_path or not os.path.isfile(rollout_path):
+        return None, None
+    model: Optional[str] = None
+    effort: Optional[str] = None
+    try:
+        with open(rollout_path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                if '"turn_context"' not in raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    continue
+                if ev.get("type") != "turn_context":
+                    continue
+                pl = ev.get("payload") or {}
+                if pl.get("model"):
+                    model = str(pl["model"])
+                if pl.get("effort"):
+                    effort = str(pl["effort"])
+                collab = pl.get("collaboration_mode") or {}
+                if isinstance(collab, dict):
+                    settings = collab.get("settings") or {}
+                    if isinstance(settings, dict):
+                        if settings.get("model"):
+                            model = str(settings["model"])
+                        if settings.get("reasoning_effort"):
+                            effort = str(settings["reasoning_effort"])
+    except Exception:
+        pass
+    return model, effort
 
 
 def find_codex_bin() -> str:
@@ -409,6 +505,24 @@ def load_text_arg(inline: Optional[str], file_path: Optional[str], use_stdin: bo
     sys.exit(f"ERROR: Must provide {label} via argument, file, or --stdin.")
 
 
+def cmd_models(args: argparse.Namespace) -> None:
+    defaults = read_codex_defaults()
+    models = read_available_models()
+    if args.json:
+        print(json.dumps({"defaults": defaults, "models": models}, ensure_ascii=False, indent=2))
+        return
+    print(f"DEFAULT_MODEL: {defaults.get('model') or '(unset)'}")
+    print(f"DEFAULT_THINKING: {defaults.get('model_reasoning_effort') or '(unset)'}")
+    if not models:
+        print("No cached models found in ~/.codex/models_cache*.json.")
+        return
+    print("AVAILABLE_MODELS:")
+    for item in models:
+        effs = ", ".join(item["efforts"]) if item["efforts"] else "-"
+        marker = " *" if item["slug"] == defaults.get("model") else ""
+        print(f"  {item['slug']}{marker} | {item['display_name']} | thinking=[{effs}]")
+
+
 def cmd_list(args: argparse.Namespace) -> None:
     clauses = ["source = 'vscode'"]
     params: List = []
@@ -527,11 +641,22 @@ def cmd_new(args: argparse.Namespace) -> None:
         else "创建后请调用 wait_threads 等待该新会话完成第一轮回复，再把新会话的 threadId 和回复摘要返回给我。"
     )
     title_clause = f"标题设为「{args.title}」，" if args.title else ""
+    req_model = (getattr(args, "model", None) or "").strip() or None
+    req_thinking = (getattr(args, "thinking", None) or "").strip() or None
+    create_extra_parts = []
+    if req_model:
+        create_extra_parts.append(f"model={json.dumps(req_model, ensure_ascii=False)}")
+    if req_thinking:
+        create_extra_parts.append(f"thinking={json.dumps(req_thinking, ensure_ascii=False)}")
+    model_clause = (
+        f"调用 create_thread 时必须显式传入参数 {', '.join(create_extra_parts)}，"
+        if create_extra_parts else ""
+    )
 
     launcher_msg = (
         f"请通过 mcp__codex_app__list_projects 找到路径为 `{project_dir}` 的项目 projectId，"
         f"然后直接调用 mcp__codex_app__create_thread 在该项目下（使用 target={{type:\"project\", projectId:...}}，不要用 projectless）"
-        f"新建一个独立的顶级 Codex 会话，{title_clause}"
+        f"新建一个独立的顶级 Codex 会话，{title_clause}{model_clause}"
         f"初始 prompt 原样发送以下内容：\n\n"
         f"<<<INITIAL_PROMPT>>>\n{prompt}\n<<<END_INITIAL_PROMPT>>>\n\n"
         f"{wait_clause}"
@@ -576,14 +701,23 @@ def cmd_new(args: argparse.Namespace) -> None:
         print(inc)
         sys.exit("WARNING: Could not resolve newly created threadId in SQLite. Check launcher output above.")
 
+    actual_model, actual_effort = extract_thread_model_effort(new_thread["rollout_path"])
+    effective_model = actual_model or req_model
+    effective_effort = actual_effort or req_thinking
     print(
         f"NEW_THREAD_ID: {new_thread['id']}\n"
         f"NEW_THREAD_CWD: {new_thread['cwd']}\n"
         f"NEW_THREAD_SOURCE: {new_thread['source']}\n"
         f"NEW_THREAD_ROLLOUT: {new_thread['rollout_path']}"
+        + (f"\nNEW_THREAD_MODEL: {effective_model}" if effective_model else "")
+        + (f"\nNEW_THREAD_THINKING: {effective_effort}" if effective_effort else "")
     )
+    if req_model and actual_model and actual_model != req_model:
+        print(f"MODEL_WARN: requested model={req_model!r} but rollout recorded model={actual_model!r}", file=sys.stderr)
+    if req_thinking and actual_effort and actual_effort != req_thinking:
+        print(f"THINKING_WARN: requested thinking={req_thinking!r} but rollout recorded effort={actual_effort!r}", file=sys.stderr)
     branch_name = args.branch or (args.title or new_thread["id"][:8])
-    append_graph_event(project_dir, {
+    spawn_event = {
         "event": "spawn",
         "thread_id": new_thread["id"],
         "parent_id": "agy-main",
@@ -592,7 +726,12 @@ def cmd_new(args: argparse.Namespace) -> None:
         "status": "running" if args.no_wait_new else ("done" if ok else status),
         "summary": prompt.strip().replace("\n", " ")[:160],
         "rollout_path": new_thread["rollout_path"],
-    })
+    }
+    if effective_model:
+        spawn_event["model"] = effective_model
+    if effective_effort:
+        spawn_event["thinking"] = effective_effort
+    append_graph_event(project_dir, spawn_event)
     wf_path = Path(project_dir) / ".agy-codex" / "workflow.json"
     has_wf_args = any([
         args.workflow_node, args.workflow_from, args.workflow_stage,
@@ -607,6 +746,8 @@ def cmd_new(args: argparse.Namespace) -> None:
             "--title", args.title or new_thread["title"][:80],
             "--session-id", new_thread["id"],
         ]
+        if effective_model:
+            wf_cmd += ["--model", effective_model]
         if args.workflow_stage:
             wf_cmd += ["--stage", args.workflow_stage]
         if args.workflow_summary:
@@ -1044,6 +1185,12 @@ def cmd_review(args: argparse.Namespace) -> None:
         return
 
     if args.thread:
+        if args.model or args.thinking:
+            print(
+                "WARN: --model / --thinking only apply when creating a new thread; "
+                "`codex queue` reuses the existing thread's model and reasoning effort.",
+                file=sys.stderr,
+            )
         send_args = argparse.Namespace(
             target=args.thread,
             message=prompt,
@@ -1065,6 +1212,8 @@ def cmd_review(args: argparse.Namespace) -> None:
         new_args = argparse.Namespace(
             project=project_dir,
             title=title,
+            model=args.model,
+            thinking=args.thinking,
             branch=args.branch,
             prompt=prompt,
             prompt_file=None,
@@ -1090,6 +1239,10 @@ def cmd_review(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Drive OpenAI Codex Desktop sessions from Agy.")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_models = sub.add_parser("models", help="Show default model/thinking from ~/.codex/config.toml and available cached Codex models")
+    p_models.add_argument("--json", action="store_true", help="Output as JSON")
+    p_models.set_defaults(func=cmd_models)
 
     p_list = sub.add_parser("list", help="List Desktop-visible (source='vscode') Codex sessions")
     p_list.add_argument("-q", "--query", help="Filter by title substring")
@@ -1117,6 +1270,8 @@ def main() -> None:
     p_new = sub.add_parser("new", help="Create a new standalone Desktop session in a project via a Launcher session")
     p_new.add_argument("--project", required=True, help="Target project directory (must exist in Codex Desktop projects)")
     p_new.add_argument("--title", help="Title for the new Desktop session")
+    p_new.add_argument("-m", "--model", help="Optional model slug for create_thread (e.g. gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra)")
+    p_new.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort for create_thread")
     p_new.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_new.add_argument("-p", "--prompt", help="Initial prompt for the new session")
     p_new.add_argument("-f", "--prompt-file", help="Read initial prompt from file")
@@ -1206,6 +1361,8 @@ def main() -> None:
     p_rev.add_argument("--files", nargs="+", help="Key files for Codex to inspect first")
     p_rev.add_argument("--thread", help="Reuse an existing Codex thread instead of spawning a new standalone review session")
     p_rev.add_argument("--title", help="Title when spawning a new Codex review session")
+    p_rev.add_argument("-m", "--model", help="Optional model slug when spawning a new Codex review session")
+    p_rev.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort when spawning a new Codex review session")
     p_rev.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_rev.add_argument("--launcher", default="@latest", help="Launcher Desktop session when spawning a new review session")
     p_rev.add_argument("--no-wait", action="store_true", help="Return immediately without waiting for Codex's review")

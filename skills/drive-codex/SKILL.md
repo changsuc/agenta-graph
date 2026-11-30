@@ -26,10 +26,11 @@ Orchestrate OpenAI Codex Desktop sessions from Antigravity (Agy) while keeping e
 
 Always invoke `~/.gemini/config/skills/drive-codex/scripts/drive_codex.py` directly via `run_command`.
 
-### 1. List Desktop-Visible Sessions
+### 1. List Desktop-Visible Sessions & Available Models
 ```bash
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py list -n 15
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py list --cwd "/path/to/project"
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py models
 ```
 
 ### 2. Send a Prompt to an Existing Desktop Session (Queue + Wait + Incremental Read)
@@ -49,6 +50,7 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>"
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>" -m "<prompt>" --facts-only
 ```
 - **Automatic Facts-First Isolation**: By default, `send`, `reply`, and `watch` call `read_session.py --facts-first`, printing `=== TURN FACTS DIGEST ===` (commands, exit codes, touched files, referenced CSV/JSON paths) **above** `[CODEX_PROSE_UNVERIFIED]`. Pass `--facts-only` whenever you want zero Codex prose in the Commander's context.
+- **Model Inheritance on `send`**: `codex queue` always reuses the existing thread's model and reasoning effort; to select a specific model/effort per task, pass `--model` / `--thinking` when spawning a new session with `new` or `review`.
 
 ### 3. Open a Brand-New Standalone Desktop Session in a Target Project
 Requires at least one existing Codex Desktop session to act as `--launcher` (defaults to `@latest` in the same project or globally).
@@ -56,12 +58,15 @@ Requires at least one existing Codex Desktop session to act as `--launcher` (def
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py new \
   --project "/path/to/project" \
   --title "新任务标题" \
+  --model "gpt-6.2-sol" \
+  --thinking high \
   --workflow-from "merge-s1" \
   --workflow-stage "S2" \
   --workflow-edge fork \
   -p "<initial prompt>"
 ```
-- Returns `NEW_THREAD_ID`, `NEW_THREAD_CWD`, `NEW_THREAD_SOURCE` (verified `vscode`), `NEW_THREAD_ROLLOUT`, and the initial turn readout.
+- Returns `NEW_THREAD_ID`, `NEW_THREAD_CWD`, `NEW_THREAD_SOURCE` (verified `vscode`), `NEW_THREAD_ROLLOUT`, `NEW_THREAD_MODEL`, `NEW_THREAD_THINKING`, and the initial turn readout.
+- **Per-Task Model & Reasoning Effort**: Pass `-m`/`--model <slug>` and/or `--thinking` (alias `--effort`: `none|minimal|low|medium|high|xhigh|max|ultra`) to explicitly forward `model` and `thinking` into `mcp__codex_app__create_thread` (run `drive_codex.py models` to see available slugs and current `~/.codex/config.toml` defaults). Omit them to inherit global defaults. Also supported on `drive_codex.py review`.
 - Pass `--no-wait-new` when the initial task is long-running and you want the new `threadId` back immediately.
 - Optional `--workflow-*` flags (`--workflow-node`, `--workflow-from`, `--workflow-kind`, `--workflow-stage`, `--workflow-edge`, `--workflow-outcome`, `--workflow-summary`) automatically register the new session in `<project>/.agy-codex/workflow.json` (via the `workflow-graph` skill) so the VS Code `Workflow Map` updates in real time. Pass `--workflow-outcome in_progress` for ongoing or long-running cluster tasks.
 - **Unified Session Naming**: Always format `--title` and `--workflow-node` according to the `workflow-graph` depth-algebra standard (`P0`, `s0.1`, `s1-1`, `s2-2-1`, `s2-2.1`, `m1`, `m2`, `ops-1`): `-k` = parallel fork (depth `+1`), `.k` = sequential continuation (depth `+0`), `m` = merge (depth `-1`), and never emit concurrent `.1` and `-1` from the same node.
