@@ -776,10 +776,10 @@ test("keeps the spine on lane zero and reuses fork lanes after the merge", () =>
   };
   const chronological = layoutWorkflow(workflow);
   assert.deepEqual(chronological.rows.map(row => [row.id, row.lane]), [
-    ["plan", 0], ["prep", 0], ["left", 1], ["right", 2], ["left-next", 1], ["merge", 0],
+    ["plan", 0], ["prep", 0], ["left", 1], ["left-next", 1], ["right", 2], ["merge", 0],
     ["next-left", 1], ["next-right", 2], ["done", 0],
   ]);
-  const [plan, prep, left, right, , merge, nextLeft] = chronological.rows;
+  const [plan, prep, left, , right, merge, nextLeft] = chronological.rows;
   assert.deepEqual(plan.refIds, ["right"]);
   assert.deepEqual(right.refIds, ["plan"]);
   assert.ok(!chronological.lines.some(edge => edge.kind === "ref"));
@@ -793,13 +793,127 @@ test("keeps the spine on lane zero and reuses fork lanes after the merge", () =>
   assert.ok(join.path.endsWith(" " + merge.x + " " + merge.y));
   assert.equal(nextLeft.x, left.x);
   assert.deepEqual(chronological.rows.map(row => [row.wave, row.shade]), [
-    [undefined, undefined], [undefined, undefined], [0, 0], [0, 1], [0, 0],
+    [undefined, undefined], [undefined, undefined], [0, 0], [0, 0], [0, 1],
     [undefined, undefined], [1, 0], [1, 1], [undefined, undefined],
   ]);
   assert.deepEqual([fork.wave, fork.shade], [left.wave, left.shade]);
   assert.deepEqual([join.wave, join.shade], [right.wave, right.shade]);
   const continuation = chronological.lines.find(line => line.from === "left-next" && line.to === "merge");
   assert.deepEqual([continuation.wave, continuation.shade], [left.wave, left.shade]);
+});
+
+test("keeps interleaved parallel branches contiguous, preserves mid-branch plan/milestone lanes, and avoids edge piercing", () => {
+  const assertZeroPiercing = layout => {
+    const rowIndex = new Map(layout.rows.map((row, i) => [row.id, i]));
+    const leftGutter = layout.rows.length ? layout.rows[0].x - layout.rows[0].lane * 20 : 20;
+    const xOf = lane => leftGutter + lane * 20;
+    for (const line of layout.lines) {
+      const fromRow = rowIndex.get(line.from);
+      const toRow = rowIndex.get(line.to);
+      assert.ok(fromRow !== undefined && toRow !== undefined);
+      const lo = Math.min(fromRow, toRow);
+      const hi = Math.max(fromRow, toRow);
+      const trackX = xOf(line.lane);
+      for (let i = lo + 1; i < hi; i++) {
+        assert.notEqual(
+          layout.rows[i].x,
+          trackX,
+          `Edge ${line.from}->${line.to} (lane ${line.lane}) pierced row ${i} (${layout.rows[i].id}, lane ${layout.rows[i].lane})`,
+        );
+      }
+    }
+  };
+
+  // Interleaved nodes[] simulating multiple sub-commanders appending across S7/S8/S9 over time.
+  const workflow = {
+    source: "explicit",
+    nodes: [
+      { id: "P0", kind: "plan", title: "P0" },
+      { id: "m5", kind: "merge", title: "m5" },
+      { id: "P4", kind: "plan", title: "P4" },
+      { id: "s9-1", kind: "session", title: "s9-1", outcome: "merged" },
+      { id: "P3", kind: "plan", title: "P3", outcome: "merged" },
+      { id: "s8-1", kind: "session", title: "s8-1", outcome: "merged" },
+      { id: "s7-1", kind: "session", title: "s7-1", outcome: "merged" },
+      { id: "P5", kind: "plan", title: "P5", outcome: "merged" },
+      { id: "s8-2", kind: "session", title: "s8-2", outcome: "merged" },
+      { id: "s9-2", kind: "session", title: "s9-2", outcome: "parked" },
+      { id: "P6", kind: "plan", title: "P6", outcome: "merged" },
+      { id: "m8-1", kind: "milestone", title: "m8-1", outcome: "merged" },
+      { id: "s7-2", kind: "session", title: "s7-2", outcome: "parked" },
+      { id: "s8-3", kind: "session", title: "s8-3", outcome: "merged" },
+      { id: "s8-4", kind: "plan", title: "s8-4", outcome: "in_progress" },
+    ],
+    edges: [
+      { from: "P0", to: "m5", kind: "flow" },
+      { from: "m5", to: "P4", kind: "fork" },
+      { from: "m5", to: "s9-1", kind: "fork" },
+      { from: "m5", to: "P3", kind: "fork" },
+      { from: "s9-1", to: "P5", kind: "flow" },
+      { from: "P5", to: "s9-2", kind: "flow" },
+      { from: "P3", to: "s7-1", kind: "flow" },
+      { from: "s7-1", to: "P6", kind: "flow" },
+      { from: "P6", to: "s7-2", kind: "flow" },
+      { from: "P4", to: "s8-1", kind: "flow" },
+      { from: "s8-1", to: "s8-2", kind: "flow" },
+      { from: "s8-2", to: "m8-1", kind: "flow" },
+      { from: "m8-1", to: "s8-3", kind: "flow" },
+      { from: "s8-3", to: "s8-4", kind: "flow" },
+    ],
+  };
+
+  const chronological = layoutWorkflow(workflow);
+  const newest = layoutWorkflow(workflow, "newest");
+  const ids = chronological.rows.map(row => row.id);
+
+  // Short terminated side-branch S9 completes first, then S7, then long active mainline S8 — each as a contiguous block.
+  assert.deepEqual(ids, [
+    "P0", "m5",
+    "s9-1", "P5", "s9-2",
+    "P3", "s7-1", "P6", "s7-2",
+    "P4", "s8-1", "s8-2", "m8-1", "s8-3", "s8-4",
+  ]);
+
+  const laneOf = id => chronological.rows.find(row => row.id === id).lane;
+  // Mid-branch plan & single-in milestone nodes stay on their branch lane instead of jumping back to lane 0.
+  assert.equal(laneOf("P5"), laneOf("s9-1"));
+  assert.ok(laneOf("P5") > 0);
+  assert.deepEqual(["P3", "s7-1", "P6", "s7-2"].map(laneOf), Array(4).fill(laneOf("P3")));
+  assert.ok(laneOf("P3") > 0);
+  assert.deepEqual(["P4", "s8-1", "s8-2", "m8-1", "s8-3", "s8-4"].map(laneOf), Array(6).fill(laneOf("P4")));
+  assert.ok(laneOf("P4") > 0);
+
+  assertZeroPiercing(chronological);
+  assertZeroPiercing(newest);
+
+  // Explicit lane-0 collision avoidance: a passing lane-0 edge forces a mid-graph merge/root off lane 0.
+  const contended = {
+    source: "explicit",
+    nodes: [
+      { id: "root", kind: "plan", title: "root" },
+      { id: "side-root", kind: "session", title: "side-root" },
+      { id: "sub-a", kind: "session", title: "sub-a" },
+      { id: "sub-b", kind: "session", title: "sub-b" },
+      { id: "sub-merge", kind: "merge", title: "sub-merge" },
+      { id: "final", kind: "merge", title: "final" },
+    ],
+    edges: [
+      { from: "root", to: "final", kind: "flow" },
+      { from: "side-root", to: "sub-a", kind: "fork" },
+      { from: "side-root", to: "sub-b", kind: "fork" },
+      { from: "sub-a", to: "sub-merge", kind: "merge" },
+      { from: "sub-b", to: "sub-merge", kind: "merge" },
+      { from: "sub-merge", to: "final", kind: "merge" },
+    ],
+  };
+  const contendedLayout = layoutWorkflow(contended);
+  assertZeroPiercing(contendedLayout);
+  assertZeroPiercing(layoutWorkflow(contended, "newest"));
+  const subMergeRow = contendedLayout.rows.find(row => row.id === "sub-merge");
+  const sideRootRow = contendedLayout.rows.find(row => row.id === "side-root");
+  assert.ok(sideRootRow.lane > 0, "side-root should shift right when lane 0 is occupied by root->final");
+  assert.ok(subMergeRow.lane > 0, "sub-merge should shift right when lane 0 is occupied by root->final");
+  assert.ok(contendedLayout.width >= Math.max(...contendedLayout.rows.map(row => row.x)) + 20);
 });
 
 test("reverses the rows and mirrors SVG coordinates with stable edge endpoints and lanes", () => {

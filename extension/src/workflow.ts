@@ -385,23 +385,123 @@ interface WorkflowTrack {
   shade?: number;
 }
 
+interface BranchStats {
+  terminated: boolean;
+  size: number;
+}
+
+function branchStatsFor(
+  startId: string,
+  nodeById: Map<string, WorkflowNode>,
+  outgoing: Map<string, WorkflowEdge[]>,
+  incoming: Map<string, WorkflowEdge[]>,
+): BranchStats {
+  const reachable = new Set<string>();
+  const stack = [startId];
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (reachable.has(id)) continue;
+    reachable.add(id);
+    for (const edge of outgoing.get(id) ?? []) {
+      if (!reachable.has(edge.to)) stack.push(edge.to);
+    }
+  }
+  let externalMerge = false;
+  let hasActiveWork = false;
+  let leafCount = 0;
+  let allLeavesClosed = true;
+  for (const id of reachable) {
+    const node = nodeById.get(id);
+    if (!node) continue;
+    if (id !== startId) {
+      for (const edge of incoming.get(id) ?? []) {
+        if (!reachable.has(edge.from)) {
+          externalMerge = true;
+          break;
+        }
+      }
+    }
+    if (node.status === "running" || node.outcome === "in_progress" || node.outcome === "rework") {
+      hasActiveWork = true;
+    }
+    const next = (outgoing.get(id) ?? []).filter(edge => edge.to !== id);
+    if (!next.length) {
+      leafCount++;
+      if (node.outcome !== "parked" && node.outcome !== "abandoned") {
+        allLeavesClosed = false;
+      }
+    }
+  }
+  return {
+    terminated: !externalMerge && !hasActiveWork && leafCount > 0 && allLeavesClosed,
+    size: reachable.size,
+  };
+}
+
 function structuralOrder(
   nodes: WorkflowNode[], outgoing: Map<string, WorkflowEdge[]>, incoming: Map<string, WorkflowEdge[]>,
 ): WorkflowNode[] {
+  const nodeById = new Map(nodes.map(node => [node.id, node]));
+  const declIndex = new Map(nodes.map((node, i) => [node.id, i]));
   const pending = new Set(nodes.map(node => node.id));
   const counts = new Map(nodes.map(node => [node.id, incoming.get(node.id)?.length ?? 0]));
-  const candidates = nodes.slice().sort((a, b) => Number(b.kind === "plan") - Number(a.kind === "plan"));
+  const statsCache = new Map<string, BranchStats>();
+  const stats = (id: string) => {
+    let cached = statsCache.get(id);
+    if (!cached) {
+      cached = branchStatsFor(id, nodeById, outgoing, incoming);
+      statsCache.set(id, cached);
+    }
+    return cached;
+  };
+  const compareForkTargets = (a: WorkflowNode, b: WorkflowNode) => {
+    const sa = stats(a.id);
+    const sb = stats(b.id);
+    if (sa.terminated !== sb.terminated) return Number(sb.terminated) - Number(sa.terminated);
+    if (sa.terminated && sa.size !== sb.size) return sa.size - sb.size;
+    return declIndex.get(a.id)! - declIndex.get(b.id)!;
+  };
+
+  // Only prioritize kind === "plan" among initial roots (in-degree 0); mid-branch plans follow their branch.
+  const initialRoots = nodes
+    .filter(node => counts.get(node.id) === 0)
+    .sort((a, b) => Number(b.kind === "plan") - Number(a.kind === "plan") || declIndex.get(a.id)! - declIndex.get(b.id)!);
+  const stack: WorkflowNode[] = initialRoots.slice().reverse();
   const ordered: WorkflowNode[] = [];
+
   while (pending.size) {
-    // Use the declared order between ready nodes and still render a hand-edited cycle.
-    const node = candidates.find(item => pending.has(item.id) && counts.get(item.id) === 0)
-      ?? candidates.find(item => pending.has(item.id))!;
+    let node: WorkflowNode | undefined;
+    while (stack.length) {
+      const candidate = stack.pop()!;
+      if (pending.has(candidate.id) && counts.get(candidate.id) === 0) {
+        node = candidate;
+        break;
+      }
+    }
+    if (!node) {
+      // Fallback for any disconnected/hand-edited cycle: prefer ready nodes, else earliest pending.
+      node = nodes.find(item => pending.has(item.id) && counts.get(item.id) === 0)
+        ?? nodes.find(item => pending.has(item.id))!;
+    }
     pending.delete(node.id);
     ordered.push(node);
+
+    const unlocked: WorkflowNode[] = [];
     for (const edge of outgoing.get(node.id) ?? []) {
       if (pending.has(edge.to)) {
-        counts.set(edge.to, counts.get(edge.to)! - 1);
+        const nextCount = counts.get(edge.to)! - 1;
+        counts.set(edge.to, nextCount);
+        if (nextCount === 0) {
+          const target = nodeById.get(edge.to);
+          if (target) unlocked.push(target);
+        }
       }
+    }
+    if (unlocked.length > 1) {
+      unlocked.sort(compareForkTargets);
+    }
+    for (let i = unlocked.length - 1; i >= 0; i--) {
+      stack.push(unlocked[i]);
     }
   }
   return ordered;
@@ -489,10 +589,21 @@ export function layoutWorkflow(workflow: Workflow, order: WorkflowOrder = "chron
       else reservations.set(lane, remaining);
     }
 
-    const nodeTrack = node.kind === "session"
-      ? arrivals.sort((a, b) => a.lane - b.lane)[0] ?? mainTrack
-      : mainTrack;
+    const sortedArrivals = arrivals.slice().sort((a, b) => a.lane - b.lane);
+    const inEdges = incoming.get(node.id) ?? [];
+    const isRoot = sortedArrivals.length === 0;
+    const isMultiMerge = node.kind === "merge"
+      || sortedArrivals.length > 1
+      || inEdges.some(edge => edge.kind === "merge");
+    const desiredTrack = isRoot || isMultiMerge ? mainTrack : sortedArrivals[0];
+    let nodeTrack = desiredTrack;
+    if (reservations.has(nodeTrack.lane)) {
+      let lane = nodeTrack.lane;
+      while (reservations.has(lane)) lane++;
+      nodeTrack = { ...nodeTrack, lane };
+    }
     nodeTracks.set(node.id, nodeTrack);
+    maxLane = Math.max(maxLane, nodeTrack.lane);
     const followers = (outgoing.get(node.id) ?? []).filter(edge => index.get(edge.to)! > position)
       .sort((a, b) => index.get(a.to)! - index.get(b.to)!);
     const wave = followers.length > 1 || followers.some(edge => edge.kind === "fork") ? nextWave++ : undefined;
