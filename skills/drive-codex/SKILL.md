@@ -59,14 +59,18 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py new \
   --project "/path/to/project" \
   --title "新任务标题" \
   --model "gpt-6.2-sol" \
-  --thinking high \
+  --thinking xhigh \
   --workflow-from "merge-s1" \
   --workflow-stage "S2" \
   --workflow-edge fork \
   -p "<initial prompt>"
 ```
 - Returns `NEW_THREAD_ID`, `NEW_THREAD_CWD`, `NEW_THREAD_SOURCE` (verified `vscode`), `NEW_THREAD_ROLLOUT`, `NEW_THREAD_MODEL`, `NEW_THREAD_THINKING`, and the initial turn readout.
-- **Per-Task Model & Reasoning Effort**: Pass `-m`/`--model <slug>` and/or `--thinking` (alias `--effort`: `none|minimal|low|medium|high|xhigh|max|ultra`) to explicitly forward `model` and `thinking` into `mcp__codex_app__create_thread` (run `drive_codex.py models` to see available slugs and current `~/.codex/config.toml` defaults). Omit them to inherit global defaults. Also supported on `drive_codex.py review`.
+- **Per-Task Model & Reasoning Effort (Default Routing Rule)**:
+  - **Theoretical review / scheme exploration / cross-model critique**: `-m "gpt-6.2-astra" --thinking xhigh`
+  - **Concrete implementation / benchmark execution / engineering ops**: `-m "gpt-6.2-sol" --thinking xhigh`
+  - Pass `-m`/`--model <slug>` and `--thinking` (alias `--effort`: `none|minimal|low|medium|high|xhigh|max|ultra`) to explicitly forward `model` and `thinking` into `mcp__codex_app__create_thread` (run `drive_codex.py models` to see available slugs; also supported on `drive_codex.py review`).
+- **Automatic No-Popup Convention (Prevents Mid-Turn Queue Deadlocks)**: By default, `drive_codex.py new` appends a concise `[指挥官协作约定]` note instructing the spawned Codex worker **not** to invoke `request_user_input_async` / `request_user_input` popups (since `codex queue` cannot steer an active turn), and instead finish its current turn (`task_complete`) with open decisions listed in prose so Agy can reply cleanly into an idle thread via `send`. Pass `--allow-async-questions` to opt out for a specific session.
 - Pass `--no-wait-new` when the initial task is long-running and you want the new `threadId` back immediately.
 - Optional `--workflow-*` flags (`--workflow-node`, `--workflow-from`, `--workflow-kind`, `--workflow-stage`, `--workflow-edge`, `--workflow-outcome`, `--workflow-summary`) automatically register the new session in `<project>/.agy-codex/workflow.json` (via the `workflow-graph` skill) so the VS Code `Workflow Map` updates in real time. Pass `--workflow-outcome in_progress` for ongoing or long-running cluster tasks.
 - **Unified Session Naming**: Always format `--title` and `--workflow-node` according to the `workflow-graph` depth-algebra standard (`P0`, `s0.1`, `s1-1`, `s2-2-1`, `s2-2.1`, `m1`, `m2`, `ops-1`): `-k` = parallel fork (depth `+1`), `.k` = sequential continuation (depth `+0`), `m` = merge (depth `-1`), and never emit concurrent `.1` and `-1` from the same node.
@@ -99,21 +103,29 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py mark "<uuid>"
 - **Terminal Outcome Required After `audit pass`**: `--event audit --status pass` only records the audit badge and does **not** clear a prior `in_progress` status in `graph.jsonl`. When the branch is actually merged, parked, or abandoned, always follow up with `--event merge --status merged` (or `park`/`abandon`) so `graph.jsonl` and `workflow.json` stay in sync.
 
 ### 5. Commander Handling of Codex Questions (`pending`, `reply`, `watch`)
-When a Codex Desktop worker calls `request_user_input_async` (or `request_user_input`), it does not need to bypass Agy or silently guess—**Agy acts as the Commander** to triage and reply:
+New sessions spawned via `drive_codex.py new` are instructed not to emit mid-turn `request_user_input_async` popups (see Section 3). If an older or manual session still emits `request_user_input_async` (or `request_user_input`), **Agy acts as the Commander** to triage and reply:
 
 ```bash
-# Check all active project threads for unanswered Codex questions
+# Check all active project threads for unanswered Codex questions (tags [QUEUED_MID_TURN] if already in Follow-up Queue)
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py pending \
   --project "/path/to/project"
 
-# Reply programmatically as Commander (auto-skips safely if the user already answered manually in Codex Desktop)
+# Reply to a single question (verifies rollout delivery; exits 4 with STATUS: queued_mid_turn if thread is still mid-turn)
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py reply "<uuid>" \
   --call-id "<call_id>" --index 0 --auto-open --answer "<chosen_answer>"
+
+# Reply to a multi-question call_id in ONE compact JSON message (matching Codex Desktop UI format)
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py reply "<uuid>" \
+  --call-id "<call_id>" --auto-open --answers "<answer_0>" "<answer_1>"
 
 # Background watcher: exits immediately on any unanswered question or turn completion to wake Agy up
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py watch \
   --project "/path/to/project" --events question,complete --timeout 3600
 ```
+- **Honest Mid-Turn Queue Detection (`STATUS: queued_mid_turn`, exit code `4`)**: Because `codex queue --resume` appends to the Follow-up Queue and cannot call `turn/steer` on a running turn, `drive_codex.py reply` checks the rollout for up to `--delivery-timeout` seconds (default `6s`) to verify whether `<send_user_message_question_reply>` actually landed.
+  - If delivered, it records `question_replied` (`delivered: true`) and proceeds to wait for turn completion.
+  - If the thread is still mid-turn and the reply stays in the Follow-up Queue, `reply` records `question_reply_queued` (`delivered: false`), prints `STATUS: queued_mid_turn` with an `open "codex://threads/<id>"` hint (click `↪ 引导` to steer immediately, or wait for the current turn to end), and exits `4` instead of hanging or falsely reporting success.
+  - `pending` continues surfacing queued-mid-turn questions with `[QUEUED_MID_TURN]`, duplicate `reply` calls refuse to double-queue without `--force`, and `watch` lists `queued_mid_turn_calls` in its banner without spinning.
 - **Automatic detection during `send`**: `drive_codex.py send` exits early with `STATUS: pending_question` (printing the exact question, options, and `reply` command) whenever Codex emits a new unanswered question mid-turn.
 - **Commander triage protocol**:
   1. **Already answered manually by the user in Codex Desktop**: `pending` ignores it and `reply` prints `ALREADY_ANSWERED` and exits cleanly—zero conflict with manual clicks.
