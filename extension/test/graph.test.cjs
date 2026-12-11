@@ -723,6 +723,69 @@ test("queues literal prompts through an executable stub", { skip: process.platfo
   ]);
 });
 
+test("resumes exec sessions via codex exec resume with literal stdin", { skip: process.platform === "win32" }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "agy-codex-exec-resume-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const stub = join(directory, "fake-codex");
+  const output = join(directory, "exec_calls.jsonl");
+  await writeFile(stub, "#!/usr/bin/env node\n"
+    + 'const fs = require("node:fs");\n'
+    + 'const stdin = fs.readFileSync(0, "utf8");\n'
+    + 'fs.appendFileSync(process.env.AGY_TEST_EXEC_OUTPUT, JSON.stringify({ argv: process.argv.slice(2), stdin }) + "\\n");\n',
+  { mode: 0o700 });
+  const code = [
+    'const { sendExecPrompt } = require(process.argv[1]);',
+    'const [root, prompt] = process.argv.slice(2);',
+    'sendExecPrompt(root, "exec-thread-1", prompt).catch(err => { console.error(err); process.exitCode = 1; });',
+  ].join("\n");
+  const prompt = "--leading-dash and multi\nline prompt $(literal)";
+  execFileSync(process.execPath, ["-e", code, require.resolve("../out/codex"), directory, prompt], {
+    env: { ...process.env, CODEX_BIN: stub, AGY_TEST_EXEC_OUTPUT: output,
+      PATH: dirname(process.execPath) + delimiter + (process.env.PATH ?? "") },
+    encoding: "utf8",
+  });
+  assert.deepEqual((await readFile(output, "utf8")).trim().split("\n").map(JSON.parse), [
+    { argv: ["exec", "resume", "--skip-git-repo-check", "exec-thread-1", "-"], stdin: prompt },
+  ]);
+});
+
+test("loads workflow-bound exec sessions with codexSource='exec' while hiding untracked exec threads", async t => {
+  const { root, codex } = await fixture(t);
+  const execRollout = join(codex, "rollout-exec-tracked.jsonl");
+  await writeFile(execRollout, jsonl([
+    row(1, "event_msg", { type: "user_message", message: "Run exec worker task." }),
+    task(2, "task_started", "turn-e1"),
+    row(3, "turn_context", { model: "gpt-6.2-sol", effort: "xhigh" }),
+    row(4, "response_item", { type: "message", role: "assistant", content: [{ type: "output_text", text: "Exec task completed cleanly." }] }),
+    task(5, "task_complete", "turn-e1", { last_agent_message: "Exec task completed cleanly." }),
+  ]));
+  execFileSync("python3", ["-c", [
+    "import sqlite3, sys",
+    "with sqlite3.connect(sys.argv[1]) as db:",
+    "    db.execute('INSERT INTO threads VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, 1767225700)', ('exec-tracked', 'exec', sys.argv[2], 'Exec worker', sys.argv[3]))",
+  ].join("\n"), join(codex, "state_5.sqlite"), root, execRollout]);
+  await mkdir(join(root, ".agy-codex"), { recursive: true });
+  await writeFile(join(root, ".agy-codex", "workflow.json"), JSON.stringify({
+    version: 1,
+    nodes: [
+      { id: "n-exec", kind: "session", title: "Exec worker node", session_id: "exec-tracked", model: "gpt-6.2-sol", stage: "S1" },
+    ],
+    edges: [],
+  }));
+  const data = await new GraphLoader(script, codex).load({ workspaceRoots: [root] });
+  const project = data.projects[0];
+  const tracked = project.sessions.find(s => s.id === "exec-tracked");
+  assert.ok(tracked, "workflow-bound exec session must be loaded");
+  assert.equal(tracked.codexThread, true);
+  assert.equal(tracked.codexSource, "exec");
+  assert.equal(tracked.status, "done");
+  assert.equal(tracked.summary, "Exec task completed cleanly.");
+  assert.equal(project.sessions.find(s => s.id === "unrelated"), undefined, "untracked exec session must remain hidden");
+  const wfNode = project.workflow.nodes.find(n => n.id === "n-exec");
+  assert.equal(wfNode.model, "gpt-6.2-sol");
+  assert.equal(wfNode.status, "done");
+});
+
 test("infers stage forks, merge nodes, chronological sessions, and short ops branches", () => {
   const sessions = [
     ["plan", "Plan parser changes"],

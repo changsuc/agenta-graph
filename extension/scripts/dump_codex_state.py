@@ -62,7 +62,7 @@ def read_state(db):
             thread["parent_thread_id"] = (
                 thread["parent_thread_id"] or parents.get(thread_id) or source_parent(thread["source"])
             )
-            if thread["source"] == "vscode" or thread["parent_thread_id"]:
+            if thread["source"] in ("vscode", "exec") or thread["parent_thread_id"]:
                 threads.append(thread)
         return threads, projects
 

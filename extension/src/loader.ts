@@ -216,6 +216,9 @@ function ledgerPhases(events: LedgerEvent[]): Phase[] {
 
 function completeSession(session: Session, events: LedgerEvent[], row?: StateThread, telemetry?: Telemetry): void {
   session.codexThread = session.id !== mainThread && session.agent !== "agy" && Boolean(row || telemetry);
+  if (row?.source) {
+    session.codexSource = row.source;
+  }
   session.status = telemetry?.phases.at(-1)?.status ?? "idle";
   session.outcome = ledgerOutcome(events);
   session.phases = telemetry?.phases.length ? telemetry.phases : ledgerPhases(events);
@@ -365,11 +368,14 @@ export class GraphLoader {
       const agyMeta = new Map<string, { title?: string; model?: string }>();
       const ids = new Set(events.keys());
       for (const node of workflow?.nodes ?? []) {
-        if (node.agent === "agy" && node.sessionId) {
+        if (!node.sessionId) continue;
+        if (node.agent === "agy") {
           ids.add(node.sessionId);
           if (!agyMeta.has(node.sessionId)) {
             agyMeta.set(node.sessionId, { title: node.title, model: node.model });
           }
+        } else if (rows.get(node.sessionId)?.source === "exec") {
+          ids.add(node.sessionId);
         }
       }
       groups.set(root, { project: { root, label, writable: workspace.includes(root), sessions: [], workflow, todos }, events, ids, agyMeta });
@@ -378,7 +384,7 @@ export class GraphLoader {
     const explicitRoots = new Map<string, string>();
     for (const root of included) {
       const group = groups.get(root)!;
-      for (const id of group.events.keys()) {
+      for (const id of group.ids) {
         if (id !== mainThread && (!explicitRoots.has(id) || inferredRoot.get(id) === root)) {
           explicitRoots.set(id, root);
         }
@@ -386,6 +392,9 @@ export class GraphLoader {
     }
     for (const row of rows.values()) {
       const ledgerRoot = [...lineages.get(row.id)!].map(id => explicitRoots.get(id)).find(Boolean);
+      if (row.source === "exec" && !row.parent_thread_id && !ledgerRoot) {
+        continue;
+      }
       const root = ledgerRoot ?? inferredRoot.get(row.id);
       if (root) {
         groups.get(root)?.ids.add(row.id);

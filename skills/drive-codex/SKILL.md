@@ -11,49 +11,55 @@ description: >-
   for a project.
 ---
 
-# Drive Codex Desktop (`drive-codex`)
+# Drive Codex (`drive-codex`)
 
-Orchestrate OpenAI Codex Desktop sessions from Antigravity (Agy) while keeping every session natively visible, inspectable, and interruptible in the Codex Desktop UI (`source = 'vscode'`).
+Orchestrate OpenAI Codex sessions from Antigravity (Agy) as the Commander, recording every session's `session_id` into `<project>/.agy-codex/workflow.json` and `.agy-codex/graph.jsonl` so every branch stays natively inspectable and resumable in VS Code's **Workflow Map** and via `read-codex-session`.
 
-## Architecture (Why This Works)
+## Architecture (Dual-Mode: Direct `codex exec` Default + Optional `--desktop`)
 
-- `codex exec` / `codex exec fork` always create `source = 'exec'` sessions that are hidden from the Codex Desktop sidebar, and `codex exec resume` fails with a writer-lock conflict on active Desktop sessions.
-- Instead, this skill uses two sanctioned mechanisms:
-  1. **`codex queue --thread <ID> --message <TEXT>`**: Safely delivers prompts into any active Codex Desktop session; Codex Desktop consumes the queue automatically and shows the turn live in the UI.
-  2. **Desktop Launcher (`mcp__codex_app__create_thread`)**: To open a **brand-new standalone top-level Desktop session** in a specific project directory, `drive_codex.py new` queues a creation request to an existing Desktop session (the "Launcher"), which calls `create_thread` with `target={type:"project", projectId:...}` and returns the new `threadId` (`source = 'vscode'`). Subsequent turns go directly to the new `threadId` via `send`.
+1. **Default Mode — Direct `codex exec` / `codex exec resume` (`source = 'exec'`)**:
+   - `drive_codex.py new` directly invokes `codex exec --json --approve-for-me -C <project>` (and `review` uses `-s read-only`), eliminating the Desktop Launcher hop, mid-turn popup deadlocks, and Follow-up Queue stalls.
+   - Exact `-m <model>` and `-c model_reasoning_effort=<level>` overrides work natively on **both** `new` and `send` (`codex exec resume`).
+   - Sessions still persist cleanly into `~/.codex/state_*.sqlite` and `rollout-*.jsonl`, bind automatically onto VS Code's **Workflow Map**, and can be opened anytime via `codex resume <ID>` or `codex://threads/<ID>`.
+2. **Optional Desktop Mode (`--desktop`, `source = 'vscode'`)**:
+   - Pass `--desktop` to `new` or `review` whenever you explicitly want a session to appear in the Codex Desktop sidebar (spawned via `mcp__codex_app__create_thread` through a Desktop Launcher, with the automatic `[指挥官协作约定]` no-popup note).
+   - `drive_codex.py send` auto-routes by target thread `source`: `exec` → `codex exec resume`, `vscode` → `codex queue --resume` (100% backward-compatible with existing Desktop threads).
 
 ## Core Commands (`drive_codex.py`)
 
 Always invoke `~/.gemini/config/skills/drive-codex/scripts/drive_codex.py` directly via `run_command`.
 
-### 1. List Desktop-Visible Sessions & Available Models
+### 1. List Codex Sessions & Available Models
 ```bash
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py list -n 15
-python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py list --cwd "/path/to/project"
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py list --cwd "/path/to/project" --source all
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py models
 ```
 
-### 2. Send a Prompt to an Existing Desktop Session (Queue + Wait + Incremental Read)
+### 2. Send a Prompt to an Existing Session (Auto-Routes `exec` vs `vscode`)
 ```bash
-# By UUID, @latest, or title keyword; waits for task_complete and prints incremental readout
+# By UUID, @latest, or title keyword; waits for completion and prints incremental facts-first readout
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid_or_keyword_or_@latest>" -m "<prompt>"
+
+# Override model/effort when resuming an `exec` thread
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<exec_uuid>" --model "gpt-6.2-astra" --thinking xhigh -m "<prompt>"
 
 # For multi-line prompts, use --stdin or -f <file> to avoid shell escaping issues
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>" --stdin <<'EOF'
 <multi-line steering prompt>
 EOF
 
-# Fire-and-forget (do not wait for completion)
+# Fire-and-forget (detached `codex exec resume` or async `codex queue`)
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>" -m "<prompt>" --no-wait
 
 # Facts-only readout (returns touched files, commands/exit codes, and data paths with ZERO Codex prose)
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>" -m "<prompt>" --facts-only
 ```
-- **Automatic Facts-First Isolation**: By default, `send`, `reply`, and `watch` call `read_session.py --facts-first`, printing `=== TURN FACTS DIGEST ===` (commands, exit codes, touched files, referenced CSV/JSON paths) **above** `[CODEX_PROSE_UNVERIFIED]`. Pass `--facts-only` whenever you want zero Codex prose in the Commander's context.
-- **Model Inheritance on `send`**: `codex queue` always reuses the existing thread's model and reasoning effort; to select a specific model/effort per task, pass `--model` / `--thinking` when spawning a new session with `new` or `review`.
+- **Automatic Facts-First Isolation**: By default, `new`, `send`, `reply`, and `watch` call `read_session.py --facts-first`, printing `=== TURN FACTS DIGEST ===` (commands, exit codes, touched files, referenced CSV/JSON paths) **above** `[CODEX_PROSE_UNVERIFIED]`. Pass `--facts-only` whenever you want zero Codex prose in the Commander's context.
+- **Model Override on `send`**: On `exec` threads, `--model` / `--thinking` override the model/effort for the resumed turn; on legacy `vscode` threads, `codex queue` always reuses the thread's existing model/effort.
 
-### 3. Open a Brand-New Standalone Desktop Session in a Target Project
-Requires at least one existing Codex Desktop session to act as `--launcher` (defaults to `@latest` in the same project or globally).
+### 3. Open a Brand-New Standalone Session in a Target Project
+By default spawns directly via `codex exec --approve-for-me` (zero Launcher required). Pass `--desktop` to spawn a Desktop-visible (`source='vscode'`) session via a Launcher instead.
 ```bash
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py new \
   --project "/path/to/project" \
@@ -65,13 +71,14 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py new \
   --workflow-edge fork \
   -p "<initial prompt>"
 ```
-- Returns `NEW_THREAD_ID`, `NEW_THREAD_CWD`, `NEW_THREAD_SOURCE` (verified `vscode`), `NEW_THREAD_ROLLOUT`, `NEW_THREAD_MODEL`, `NEW_THREAD_THINKING`, and the initial turn readout.
+- Returns `NEW_THREAD_ID`, `NEW_THREAD_CWD`, `NEW_THREAD_SOURCE` (`exec` by default, or `vscode` with `--desktop`), `NEW_THREAD_ROLLOUT`, `NEW_THREAD_MODEL`, `NEW_THREAD_THINKING`, and the initial turn readout (or `NEW_THREAD_PID` + `NEW_THREAD_EXEC_LOG` when `--no-wait-new` launches detached).
 - **Per-Task Model & Reasoning Effort (Default Routing Rule)**:
   - **Theoretical review / scheme exploration / cross-model critique**: `-m "gpt-6.2-astra" --thinking xhigh`
   - **Concrete implementation / benchmark execution / engineering ops**: `-m "gpt-6.2-sol" --thinking xhigh`
-  - Pass `-m`/`--model <slug>` and `--thinking` (alias `--effort`: `none|minimal|low|medium|high|xhigh|max|ultra`) to explicitly forward `model` and `thinking` into `mcp__codex_app__create_thread` (run `drive_codex.py models` to see available slugs; also supported on `drive_codex.py review`).
-- **Automatic No-Popup Convention (Prevents Mid-Turn Queue Deadlocks)**: By default, `drive_codex.py new` appends a concise `[指挥官协作约定]` note instructing the spawned Codex worker **not** to invoke `request_user_input_async` / `request_user_input` popups (since `codex queue` cannot steer an active turn), and instead finish its current turn (`task_complete`) with open decisions listed in prose so Agy can reply cleanly into an idle thread via `send`. Pass `--allow-async-questions` to opt out for a specific session.
-- Pass `--no-wait-new` when the initial task is long-running and you want the new `threadId` back immediately.
+  - Pass `-m`/`--model <slug>` and `--thinking` (alias `--effort`: `none|minimal|low|medium|high|xhigh|max|ultra`) — applied directly via `codex exec` (or forwarded into `create_thread` under `--desktop`).
+- **Sandbox Mode (`--sandbox`)**: Defaults to `auto` (`--approve-for-me`, automatic review + `workspace-write`). Use `--sandbox read-only` (default for `review`), `workspace-write`, or `danger-full-access` when needed.
+- **Desktop Mode No-Popup Convention**: When `--desktop` is used, `drive_codex.py new` automatically appends `[指挥官协作约定]` prohibiting mid-turn `request_user_input_async` popups (opt out with `--allow-async-questions`).
+- Pass `--no-wait-new` when the initial task is long-running and you want the new `threadId` back immediately (in `exec` mode, launches detached and returns as soon as `thread.started` emits `thread_id`).
 - Optional `--workflow-*` flags (`--workflow-node`, `--workflow-from`, `--workflow-kind`, `--workflow-stage`, `--workflow-edge`, `--workflow-outcome`, `--workflow-summary`) automatically register the new session in `<project>/.agy-codex/workflow.json` (via the `workflow-graph` skill) so the VS Code `Workflow Map` updates in real time. Pass `--workflow-outcome in_progress` for ongoing or long-running cluster tasks.
 - **Unified Session Naming**: Always format `--title` and `--workflow-node` according to the `workflow-graph` depth-algebra standard (`P0`, `s0.1`, `s1-1`, `s2-2-1`, `s2-2.1`, `m1`, `m2`, `ops-1`): `-k` = parallel fork (depth `+1`), `.k` = sequential continuation (depth `+0`), `m` = merge (depth `-1`), and never emit concurrent `.1` and `-1` from the same node.
 - After obtaining `NEW_THREAD_ID`, drive all subsequent turns directly via `send <NEW_THREAD_ID>`.

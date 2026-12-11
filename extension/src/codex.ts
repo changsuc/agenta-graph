@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { delimiter, resolve } from "node:path";
@@ -46,6 +46,32 @@ export async function queuePrompt(root: string, threadId: string, prompt: string
     const detail = stderr?.trim().replaceAll(prompt, "[prompt]").slice(0, 500);
     throw new Error(detail || "Codex CLI exited with " + (code ?? "an unknown error") + ".");
   }
+}
+
+export async function sendExecPrompt(root: string, threadId: string, prompt: string): Promise<void> {
+  const executable = await resolveCodexBinary();
+  if (!executable) throw new Error("Codex CLI was not found. Set CODEX_BIN to its executable or add codex to PATH.");
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      executable,
+      ["exec", "resume", "--skip-git-repo-check", threadId, "-"],
+      { cwd: root, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", chunk => {
+      if (stderr.length < 4096) stderr += String(chunk);
+    });
+    child.on("error", rejectPromise);
+    child.on("close", code => {
+      if (code === 0) {
+        resolvePromise();
+      } else {
+        const detail = stderr.trim().replaceAll(prompt, "[prompt]").slice(0, 500);
+        rejectPromise(new Error(detail || "Codex exec resume exited with " + (code ?? "an unknown error") + "."));
+      }
+    });
+    child.stdin.end(prompt);
+  });
 }
 
 const defaultAgyPaths = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"];

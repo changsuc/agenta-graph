@@ -77,6 +77,7 @@ export interface Session {
   gitHead?: string;
   rolloutPath?: string;
   codexThread?: boolean;
+  codexSource?: string;
   status: Status;
   outcome?: Outcome;
   summary?: string;

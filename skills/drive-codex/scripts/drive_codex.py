@@ -244,8 +244,12 @@ def fmt_ts(ts: Optional[int]) -> str:
         return str(ts)
 
 
-def resolve_desktop_thread(target: str, cwd_filter: Optional[str] = None) -> Dict[str, str]:
-    """Resolve UUID, @latest, or title keyword to a Desktop (source='vscode') thread."""
+def resolve_desktop_thread(
+    target: str,
+    cwd_filter: Optional[str] = None,
+    sources: Tuple[str, ...] = ("vscode", "exec"),
+) -> Dict[str, str]:
+    """Resolve UUID, @latest, or title keyword to a Codex thread (vscode or exec)."""
     if UUID_RE.fullmatch(target.strip()):
         rows = query_db(
             "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads WHERE id = ?",
@@ -259,12 +263,15 @@ def resolve_desktop_thread(target: str, cwd_filter: Optional[str] = None) -> Dic
             "source": r[3] or "", "rollout_path": r[4] or "", "updated_at": fmt_ts(r[5]),
         }
 
+    src_placeholders = ",".join("?" for _ in sources)
+    src_clause = f"source IN ({src_placeholders})"
+
     if target == "@latest":
         if cwd_filter:
             rows = query_db(
-                "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
-                "WHERE source = 'vscode' AND cwd = ? ORDER BY updated_at DESC LIMIT 1",
-                (cwd_filter,),
+                f"SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
+                f"WHERE {src_clause} AND cwd = ? ORDER BY updated_at DESC LIMIT 1",
+                (*sources, cwd_filter),
             )
             if rows:
                 r = rows[0]
@@ -273,34 +280,35 @@ def resolve_desktop_thread(target: str, cwd_filter: Optional[str] = None) -> Dic
                     "source": r[3] or "", "rollout_path": r[4] or "", "updated_at": fmt_ts(r[5]),
                 }
         rows = query_db(
-            "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
-            "WHERE source = 'vscode' ORDER BY updated_at DESC LIMIT 1"
+            f"SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
+            f"WHERE {src_clause} ORDER BY updated_at DESC LIMIT 1",
+            sources,
         )
         if not rows:
-            sys.exit("ERROR: No Desktop (source='vscode') threads found.")
+            sys.exit(f"ERROR: No Codex threads found for sources={sources}.")
         r = rows[0]
         return {
             "id": r[0], "title": r[1] or "", "cwd": r[2] or "",
             "source": r[3] or "", "rollout_path": r[4] or "", "updated_at": fmt_ts(r[5]),
         }
 
-    # Substring match on title (preferring source='vscode')
+    # Substring match on title
     if cwd_filter:
         rows = query_db(
-            "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
-            "WHERE source = 'vscode' AND cwd = ? AND title LIKE ? ORDER BY updated_at DESC LIMIT 5",
-            (cwd_filter, f"%{target}%"),
+            f"SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
+            f"WHERE {src_clause} AND cwd = ? AND title LIKE ? ORDER BY updated_at DESC LIMIT 5",
+            (*sources, cwd_filter, f"%{target}%"),
         )
     else:
         rows = []
     if not rows:
         rows = query_db(
-            "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
-            "WHERE source = 'vscode' AND title LIKE ? ORDER BY updated_at DESC LIMIT 5",
-            (f"%{target}%",),
+            f"SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
+            f"WHERE {src_clause} AND title LIKE ? ORDER BY updated_at DESC LIMIT 5",
+            (*sources, f"%{target}%"),
         )
     if not rows:
-        sys.exit(f"ERROR: No Desktop (source='vscode') thread matched keyword: {target!r}")
+        sys.exit(f"ERROR: No Codex thread matched keyword: {target!r}")
     r = rows[0]
     return {
         "id": r[0], "title": r[1] or "", "cwd": r[2] or "",
@@ -695,8 +703,158 @@ def cmd_models(args: argparse.Namespace) -> None:
         print(f"  {item['slug']}{marker} | {item['display_name']} | thinking=[{effs}]")
 
 
+def build_exec_new_cmd(
+    codex: str,
+    project_dir: str,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+    sandbox: str = "auto",
+) -> List[str]:
+    """Build a `codex exec --json` command that reads the initial prompt from stdin."""
+    cmd = [codex, "exec", "--json", "--skip-git-repo-check", "-C", project_dir]
+    if sandbox == "read-only":
+        cmd += ["-s", "read-only"]
+    elif sandbox == "workspace-write":
+        cmd += ["-s", "workspace-write"]
+    elif sandbox == "danger-full-access":
+        cmd += ["--dangerously-bypass-approvals-and-sandbox"]
+    else:
+        cmd += ["--approve-for-me"]
+    if model:
+        cmd += ["-m", model]
+    if thinking:
+        cmd += ["-c", f"model_reasoning_effort={json.dumps(thinking)}"]
+    cmd.append("-")
+    return cmd
+
+
+def build_exec_resume_cmd(
+    codex: str,
+    thread_id: str,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+) -> List[str]:
+    """Build a `codex exec resume --json` command that reads the follow-up prompt from stdin."""
+    cmd = [codex, "exec", "resume", "--json", "--skip-git-repo-check"]
+    if model:
+        cmd += ["-m", model]
+    if thinking:
+        cmd += ["-c", f"model_reasoning_effort={json.dumps(thinking)}"]
+    cmd += [thread_id, "-"]
+    return cmd
+
+
+def _parse_thread_id_from_jsonl(text: str) -> Optional[str]:
+    for raw in text.splitlines():
+        if '"thread.started"' not in raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except Exception:
+            continue
+        if ev.get("type") == "thread.started" and ev.get("thread_id"):
+            return str(ev["thread_id"])
+    return None
+
+
+def _exec_log_path(project_dir: str, prefix: str) -> Path:
+    base = Path(project_dir) / ".agy-codex" / "exec_logs"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        base = Path("/tmp") / "agy_codex_exec_logs"
+        base.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return base / f"{prefix}_{stamp}.jsonl"
+
+
+def run_codex_exec_sync(
+    cmd: List[str],
+    prompt: str,
+    cwd: str,
+    timeout: int = 600,
+) -> Tuple[Optional[str], int, str]:
+    """Run `codex exec` / `codex exec resume` synchronously, returning (thread_id, returncode, stderr)."""
+    try:
+        p = subprocess.run(
+            cmd,
+            input=prompt,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout if timeout > 0 else None,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
+        err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
+        return _parse_thread_id_from_jsonl(out), 124, err.strip()
+    tid = _parse_thread_id_from_jsonl(p.stdout or "")
+    return tid, p.returncode, (p.stderr or "").strip()
+
+
+def spawn_codex_exec_detached(
+    cmd: List[str],
+    prompt: str,
+    cwd: str,
+    project_dir: str,
+    prefix: str = "exec",
+    wait_for_thread_id: bool = True,
+    start_timeout: float = 20.0,
+) -> Tuple[Optional[str], int, str]:
+    """Spawn `codex exec` detached (start_new_session=True) and optionally wait briefly for thread.started."""
+    log_path = _exec_log_path(project_dir, prefix)
+    prompt_path = log_path.with_suffix(".prompt.txt")
+    prompt_path.write_text(prompt, encoding="utf-8")
+    with open(prompt_path, "r", encoding="utf-8") as fin, open(log_path, "w", encoding="utf-8") as fout:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=fin,
+            stdout=fout,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    tid: Optional[str] = None
+    if wait_for_thread_id:
+        deadline = time.time() + max(1.0, start_timeout)
+        while time.time() < deadline:
+            if log_path.exists():
+                tid = _parse_thread_id_from_jsonl(log_path.read_text(encoding="utf-8", errors="replace"))
+                if tid:
+                    break
+            if proc.poll() is not None:
+                if log_path.exists():
+                    tid = _parse_thread_id_from_jsonl(log_path.read_text(encoding="utf-8", errors="replace"))
+                break
+            time.sleep(0.25)
+    return tid, proc.pid, str(log_path)
+
+
+def lookup_thread_in_db(tid: str, retries: int = 8, delay: float = 0.25) -> Optional[Dict[str, str]]:
+    for _ in range(max(1, retries)):
+        rows = query_db(
+            "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads WHERE id = ?",
+            (tid,),
+        )
+        if rows:
+            r = rows[0]
+            return {
+                "id": r[0], "title": r[1] or "", "cwd": r[2] or "",
+                "source": r[3] or "", "rollout_path": r[4] or "", "updated_at": fmt_ts(r[5]),
+            }
+        time.sleep(delay)
+    return None
+
+
 def cmd_list(args: argparse.Namespace) -> None:
-    clauses = ["source = 'vscode'"]
+    src_mode = getattr(args, "source", "all") or "all"
+    if src_mode == "vscode":
+        clauses = ["source = 'vscode'"]
+    elif src_mode == "exec":
+        clauses = ["source = 'exec'"]
+    else:
+        clauses = ["source IN ('vscode', 'exec')"]
     params: List = []
     if args.cwd:
         clauses.append("cwd = ?")
@@ -706,15 +864,15 @@ def cmd_list(args: argparse.Namespace) -> None:
         params.append(f"%{args.query}%")
     where = " AND ".join(clauses)
     rows = query_db(
-        f"SELECT id, updated_at, cwd, title FROM threads WHERE {where} ORDER BY updated_at DESC LIMIT ?",
+        f"SELECT id, updated_at, source, cwd, title FROM threads WHERE {where} ORDER BY updated_at DESC LIMIT ?",
         tuple(params + [args.limit]),
     )
     if not rows:
-        print("No Desktop (source='vscode') threads found.")
+        print(f"No Codex threads found (source={src_mode}).")
         return
-    for tid, upd, cwd, title in rows:
+    for tid, upd, src, cwd, title in rows:
         short_title = (title or "(untitled)").replace("\n", " ")[:90]
-        print(f"{tid} | {fmt_ts(upd)} | {cwd} | {short_title}")
+        print(f"{tid} | {fmt_ts(upd)} | {src:<6} | {cwd} | {short_title}")
 
 
 def cmd_send(args: argparse.Namespace) -> None:
@@ -724,6 +882,64 @@ def cmd_send(args: argparse.Namespace) -> None:
     tid = thread["id"]
     rollout = thread["rollout_path"]
     start_lines = count_lines(rollout)
+    req_model = (getattr(args, "model", None) or "").strip() or None
+    req_thinking = (getattr(args, "thinking", None) or "").strip() or None
+
+    if thread["source"] == "exec":
+        cwd = thread["cwd"] or os.getcwd()
+        cmd = build_exec_resume_cmd(codex, tid, model=req_model, thinking=req_thinking)
+        append_graph_event(cwd, {
+            "event": "turn_sent",
+            "thread_id": tid,
+            "parent_id": "agy-main",
+            "branch": args.branch or tid[:8],
+            "title": safe_thread_title(thread["title"]),
+            "status": "running",
+            "source": "exec",
+            "summary": message.strip().replace("\n", " ")[:160],
+            "rollout_path": rollout,
+            **({"model": req_model} if req_model else {}),
+            **({"thinking": req_thinking} if req_thinking else {}),
+        })
+        auto_link_active_commander(cwd, tid)
+        if args.no_wait:
+            _, pid, exec_log = spawn_codex_exec_detached(
+                cmd, message, cwd=cwd, project_dir=cwd, prefix=f"resume_{tid[:8]}", wait_for_thread_id=False
+            )
+            print(f"EXEC_RESUMED_DETACHED -> thread={tid} | pid={pid} | cwd={cwd} | start_line={start_lines}")
+            print(f"EXEC_LOG: {exec_log}")
+            print(f"Next incremental read: --from-line {start_lines + 1}")
+            return
+
+        _, rc, err = run_codex_exec_sync(cmd, message, cwd=cwd, timeout=args.timeout)
+        total_lines = count_lines(rollout)
+        status = "task_complete" if rc == 0 else ("timeout" if rc == 124 else f"exec_error({rc})")
+        if err and rc != 0:
+            print(f"EXEC_STDERR: {err[:600]}", file=sys.stderr)
+        append_graph_event(cwd, {
+            "event": "turn_done",
+            "thread_id": tid,
+            "parent_id": "agy-main",
+            "branch": args.branch or tid[:8],
+            "title": safe_thread_title(thread["title"]),
+            "status": "done" if rc == 0 else status,
+            "source": "exec",
+            "summary": f"lines {start_lines + 1}..{total_lines}",
+            "rollout_path": rollout,
+        })
+        print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
+        print("=== INCREMENTAL OUTPUT ===")
+        print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
+        if rc != 0:
+            sys.exit(2 if rc == 124 else rc)
+        return
+
+    if req_model or req_thinking:
+        print(
+            "WARN: --model / --thinking only apply to exec threads on `send`; "
+            "`codex queue` reuses the existing Desktop (vscode) thread's model and reasoning effort.",
+            file=sys.stderr,
+        )
 
     warn = queue_thread_message(codex, tid, message, auto_open=args.auto_open)
     print(f"QUEUED -> thread={tid} | cwd={thread['cwd']} | start_line={start_lines}")
@@ -735,7 +951,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         "thread_id": tid,
         "parent_id": "agy-main",
         "branch": args.branch or tid[:8],
-        "title": thread["title"][:80],
+        "title": safe_thread_title(thread["title"]),
         "status": "running",
         "summary": message.strip().replace("\n", " ")[:160],
         "rollout_path": rollout,
@@ -801,12 +1017,133 @@ def cmd_send(args: argparse.Namespace) -> None:
 def cmd_new(args: argparse.Namespace) -> None:
     codex = find_codex_bin()
     raw_prompt = load_text_arg(args.prompt, args.prompt_file, args.stdin, "--prompt / --prompt-file / --stdin")
+    project_dir = os.path.abspath(args.project)
+    req_model = (getattr(args, "model", None) or "").strip() or None
+    req_thinking = (getattr(args, "thinking", None) or "").strip() or None
+    use_desktop = getattr(args, "desktop", False)
+
+    if not use_desktop:
+        sandbox = getattr(args, "sandbox", "auto") or "auto"
+        cmd = build_exec_new_cmd(codex, project_dir, model=req_model, thinking=req_thinking, sandbox=sandbox)
+        exec_log = None
+        exec_pid = None
+        rc = 0
+        err = ""
+        if args.no_wait_new:
+            new_tid, exec_pid, exec_log = spawn_codex_exec_detached(
+                cmd,
+                raw_prompt,
+                cwd=project_dir,
+                project_dir=project_dir,
+                prefix="exec",
+                wait_for_thread_id=True,
+                start_timeout=max(10.0, float(args.start_timeout or 20)),
+            )
+            if not new_tid:
+                log_tail = ""
+                if exec_log and os.path.isfile(exec_log):
+                    log_tail = Path(exec_log).read_text(encoding="utf-8", errors="replace")[-1200:]
+                sys.exit(f"ERROR: Could not capture thread_id from detached `codex exec` (pid={exec_pid}, log={exec_log}).\n{log_tail}")
+            ok = True
+            status = "running"
+        else:
+            new_tid, rc, err = run_codex_exec_sync(cmd, raw_prompt, cwd=project_dir, timeout=args.timeout)
+            if err and rc != 0:
+                print(f"EXEC_STDERR: {err[:800]}", file=sys.stderr)
+            if not new_tid:
+                sys.exit(f"ERROR: `codex exec` exited with code {rc} without emitting thread.started.\n{err[:800]}")
+            ok = rc == 0
+            status = "done" if rc == 0 else ("timeout" if rc == 124 else f"exec_error({rc})")
+
+        new_thread = lookup_thread_in_db(new_tid) or {
+            "id": new_tid,
+            "title": args.title or "",
+            "cwd": project_dir,
+            "source": "exec",
+            "rollout_path": "",
+            "updated_at": "-",
+        }
+        actual_model, actual_effort = extract_thread_model_effort(new_thread["rollout_path"])
+        effective_model = actual_model or req_model
+        effective_effort = actual_effort or req_thinking
+        print(
+            f"NEW_THREAD_ID: {new_thread['id']}\n"
+            f"NEW_THREAD_CWD: {new_thread['cwd']}\n"
+            f"NEW_THREAD_SOURCE: {new_thread['source']}\n"
+            f"NEW_THREAD_ROLLOUT: {new_thread['rollout_path']}"
+            + (f"\nNEW_THREAD_MODEL: {effective_model}" if effective_model else "")
+            + (f"\nNEW_THREAD_THINKING: {effective_effort}" if effective_effort else "")
+            + (f"\nNEW_THREAD_PID: {exec_pid}" if exec_pid else "")
+            + (f"\nNEW_THREAD_EXEC_LOG: {exec_log}" if exec_log else "")
+        )
+        branch_name = args.branch or (args.title or new_thread["id"][:8])
+        spawn_event = {
+            "event": "spawn",
+            "thread_id": new_thread["id"],
+            "parent_id": "agy-main",
+            "branch": branch_name,
+            "title": args.title or new_thread["title"][:80],
+            "status": status,
+            "source": new_thread["source"],
+            "summary": raw_prompt.strip().replace("\n", " ")[:160],
+            "rollout_path": new_thread["rollout_path"],
+        }
+        if effective_model:
+            spawn_event["model"] = effective_model
+        if effective_effort:
+            spawn_event["thinking"] = effective_effort
+        if exec_pid:
+            spawn_event["pid"] = exec_pid
+        if exec_log:
+            spawn_event["exec_log"] = exec_log
+        append_graph_event(project_dir, spawn_event)
+
+        wf_path = Path(project_dir) / ".agy-codex" / "workflow.json"
+        has_wf_args = any([
+            args.workflow_node, args.workflow_from, args.workflow_stage,
+            args.workflow_summary, args.workflow_outcome, args.workflow_kind != "session",
+        ])
+        if has_wf_args or wf_path.exists():
+            wf_cmd = [
+                "add-node",
+                "--project", project_dir,
+                "--id", args.workflow_node or f"s-{new_thread['id'][:8]}",
+                "--kind", args.workflow_kind,
+                "--title", args.title or new_thread["title"][:80] or new_thread["id"][:8],
+                "--session-id", new_thread["id"],
+            ]
+            if effective_model:
+                wf_cmd += ["--model", effective_model]
+            if args.workflow_stage:
+                wf_cmd += ["--stage", args.workflow_stage]
+            if args.workflow_summary:
+                wf_cmd += ["--summary", args.workflow_summary]
+            if args.workflow_outcome:
+                wf_cmd += ["--outcome", args.workflow_outcome]
+            if args.workflow_from:
+                wf_cmd += ["--from"] + args.workflow_from
+                wf_cmd += ["--edge-kind", args.workflow_edge]
+                if args.workflow_edge_label:
+                    wf_cmd += ["--edge-label", args.workflow_edge_label]
+            run_workflow_sync(wf_cmd)
+            auto_link_active_commander(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}")
+        if not args.no_wait_new:
+            print("=== NEW THREAD READOUT ===")
+            print(read_incremental(new_thread["id"], 1, show_tools=not getattr(args, "no_tools", False), facts_only=getattr(args, "facts_only", False)))
+        if not ok:
+            sys.exit(2 if rc == 124 else rc)
+        return
+
+    # Legacy/optional Desktop-visible path (--desktop): spawn via Desktop Launcher (source='vscode')
     prompt = inject_no_popup_protocol(
         raw_prompt,
         allow_async_questions=getattr(args, "allow_async_questions", False),
     )
-    project_dir = os.path.abspath(args.project)
-    launcher = resolve_desktop_thread(args.launcher, cwd_filter=project_dir if args.launcher == "@latest" else None)
+    launcher = resolve_desktop_thread(
+        args.launcher,
+        cwd_filter=project_dir if args.launcher == "@latest" else None,
+        sources=("vscode",),
+    )
     ltid = launcher["id"]
     lrollout = launcher["rollout_path"]
     start_lines = count_lines(lrollout)
@@ -817,8 +1154,6 @@ def cmd_new(args: argparse.Namespace) -> None:
         else "创建后请调用 wait_threads 等待该新会话完成第一轮回复，再把新会话的 threadId 和回复摘要返回给我。"
     )
     title_clause = f"标题设为「{args.title}」，" if args.title else ""
-    req_model = (getattr(args, "model", None) or "").strip() or None
-    req_thinking = (getattr(args, "thinking", None) or "").strip() or None
     create_extra_parts = []
     if req_model:
         create_extra_parts.append(f"model={json.dumps(req_model, ensure_ascii=False)}")
@@ -1039,13 +1374,13 @@ def resolve_watch_threads(project_dir: Optional[str], targets: Optional[List[str
                 pass
         rows = query_db(
             "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
-            "WHERE source = 'vscode' AND cwd = ? ORDER BY updated_at DESC LIMIT 8",
+            "WHERE source IN ('vscode', 'exec') AND cwd = ? ORDER BY updated_at DESC LIMIT 8",
             (abs_proj,),
         )
     else:
         rows = query_db(
             "SELECT id, title, cwd, source, rollout_path, updated_at FROM threads "
-            "WHERE source = 'vscode' ORDER BY updated_at DESC LIMIT 8"
+            "WHERE source IN ('vscode', 'exec') ORDER BY updated_at DESC LIMIT 8"
         )
     for r in rows:
         if r[0] not in seen:
@@ -1544,24 +1879,21 @@ def cmd_review(args: argparse.Namespace) -> None:
         return
 
     if args.thread:
-        if args.model or args.thinking:
-            print(
-                "WARN: --model / --thinking only apply when creating a new thread; "
-                "`codex queue` reuses the existing thread's model and reasoning effort.",
-                file=sys.stderr,
-            )
         send_args = argparse.Namespace(
             target=args.thread,
             message=prompt,
             message_file=None,
             stdin=False,
             cwd=project_dir,
+            model=args.model,
+            thinking=args.thinking,
             no_wait=args.no_wait,
             timeout=args.timeout,
             start_timeout=args.start_timeout,
             auto_open=args.auto_open,
             poll=args.poll,
             no_tools=args.no_tools,
+            facts_only=False,
             ignore_questions=False,
             branch=args.branch,
         )
@@ -1573,6 +1905,8 @@ def cmd_review(args: argparse.Namespace) -> None:
             title=title,
             model=args.model,
             thinking=args.thinking,
+            desktop=getattr(args, "desktop", False),
+            sandbox="read-only",
             branch=args.branch,
             prompt=prompt,
             prompt_file=None,
@@ -1584,6 +1918,8 @@ def cmd_review(args: argparse.Namespace) -> None:
             start_timeout=args.start_timeout,
             auto_open=args.auto_open,
             poll=args.poll,
+            no_tools=args.no_tools,
+            facts_only=False,
             workflow_node=args.workflow_node,
             workflow_from=args.workflow_from,
             workflow_kind=args.workflow_kind,
@@ -1604,17 +1940,20 @@ def main() -> None:
     p_models.add_argument("--json", action="store_true", help="Output as JSON")
     p_models.set_defaults(func=cmd_models)
 
-    p_list = sub.add_parser("list", help="List Desktop-visible (source='vscode') Codex sessions")
+    p_list = sub.add_parser("list", help="List Codex sessions (vscode and exec)")
     p_list.add_argument("-q", "--query", help="Filter by title substring")
     p_list.add_argument("--cwd", help="Filter by exact project directory")
+    p_list.add_argument("--source", default="all", choices=["all", "vscode", "exec"], help="Filter by thread source (default: all)")
     p_list.add_argument("-n", "--limit", type=int, default=15, help="Max results (default: 15)")
     p_list.set_defaults(func=cmd_list)
 
-    p_send = sub.add_parser("send", help="Queue a message to an existing Desktop session and wait for completion")
+    p_send = sub.add_parser("send", help="Send a prompt to an existing Codex session (auto-routes: exec -> codex exec resume, vscode -> codex queue)")
     p_send.add_argument("target", help="Thread UUID, @latest, or title substring")
     p_send.add_argument("-m", "--message", help="Prompt text to send")
     p_send.add_argument("-f", "--message-file", help="Read prompt text from file")
     p_send.add_argument("--stdin", action="store_true", help="Read prompt text from stdin")
+    p_send.add_argument("--model", help="Optional model override when resuming an exec thread")
+    p_send.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort override when resuming an exec thread")
     p_send.add_argument("--cwd", help="Optional CWD filter when resolving @latest or keyword")
     p_send.add_argument("--no-wait", action="store_true", help="Queue asynchronously without waiting for completion")
     p_send.add_argument("--timeout", type=int, default=600, help="Wait timeout in seconds (default: 600)")
@@ -1627,11 +1966,15 @@ def main() -> None:
     p_send.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_send.set_defaults(func=cmd_send)
 
-    p_new = sub.add_parser("new", help="Create a new standalone Desktop session in a project via a Launcher session")
-    p_new.add_argument("--project", required=True, help="Target project directory (must exist in Codex Desktop projects)")
-    p_new.add_argument("--title", help="Title for the new Desktop session")
-    p_new.add_argument("-m", "--model", help="Optional model slug for create_thread (e.g. gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra)")
-    p_new.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort for create_thread")
+    p_new = sub.add_parser("new", help="Create a new standalone Codex session (default: direct `codex exec`; pass --desktop for Desktop-visible Launcher mode)")
+    p_new.add_argument("--project", required=True, help="Target project directory")
+    p_new.add_argument("--title", help="Title for the new session (recorded in workflow.json and graph.jsonl)")
+    p_new.add_argument("-m", "--model", help="Optional model slug (e.g. gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra)")
+    p_new.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort")
+    p_new.add_argument("--desktop", action="store_true", help="Spawn a Codex Desktop-visible (source='vscode') session via Launcher instead of direct `codex exec`")
+    p_new.add_argument("--sandbox", default="auto", choices=["auto", "read-only", "workspace-write", "danger-full-access"], help="Sandbox mode for `codex exec` (default: auto -> --approve-for-me)")
+    p_new.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
+    p_new.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest and omit Codex prose")
     p_new.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_new.add_argument("-p", "--prompt", help="Initial prompt for the new session")
     p_new.add_argument("-f", "--prompt-file", help="Read initial prompt from file")
@@ -1726,8 +2069,9 @@ def main() -> None:
     p_rev.add_argument("--files", nargs="+", help="Key files for Codex to inspect first")
     p_rev.add_argument("--thread", help="Reuse an existing Codex thread instead of spawning a new standalone review session")
     p_rev.add_argument("--title", help="Title when spawning a new Codex review session")
-    p_rev.add_argument("-m", "--model", help="Optional model slug when spawning a new Codex review session")
-    p_rev.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort when spawning a new Codex review session")
+    p_rev.add_argument("-m", "--model", help="Optional model slug when spawning or resuming an exec review session")
+    p_rev.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort when spawning or resuming an exec review session")
+    p_rev.add_argument("--desktop", action="store_true", help="Spawn a Desktop-visible (source='vscode') review session via Launcher instead of read-only `codex exec`")
     p_rev.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_rev.add_argument("--launcher", default="@latest", help="Launcher Desktop session when spawning a new review session")
     p_rev.add_argument("--no-wait", action="store_true", help="Return immediately without waiting for Codex's review")

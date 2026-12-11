@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, relative, resolve } from "node:path";
 import * as vscode from "vscode";
-import { agyResumeCommand, queuePrompt, resumeCommand, sendAgyPrompt, threadDeepLink } from "./codex";
+import { agyResumeCommand, queuePrompt, resumeCommand, sendAgyPrompt, sendExecPrompt, threadDeepLink } from "./codex";
 import { appendDisposition, GraphLoader } from "./loader";
 import { layoutProject, sessionForView } from "./layout";
 import { GraphData, isDisposition, mainThread, Project, Session, Status } from "./model";
@@ -753,6 +753,21 @@ export function activate(context: vscode.ExtensionContext): void {
                 await refresh(true);
               } catch (error) {
                 void vscode.window.showErrorMessage("Could not send prompt to Agy session. " + (error instanceof Error ? error.message : String(error)));
+              }
+            },
+          );
+          return;
+        }
+        if (session.codexSource === "exec") {
+          void vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: "Running Codex exec session: " + session.title },
+            async () => {
+              try {
+                await sendExecPrompt(project.root, session.id, prompt);
+                void vscode.window.showInformationMessage("Codex exec session completed: " + session.title + ".");
+                await refresh(true);
+              } catch (error) {
+                void vscode.window.showErrorMessage("Could not resume Codex exec session. " + (error instanceof Error ? error.message : String(error)));
               }
             },
           );
