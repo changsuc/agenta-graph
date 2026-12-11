@@ -161,6 +161,13 @@ Combine four skills into a low-latency, anti-contamination closed loop:
 3. **Optional Track Sub-Commander (Pattern C)**: Trigger on demand when a track is expected to take **≥ 5 iterative debug/ops turns** or manage **≥ 2 related Codex sessions**. Register in the top `commanders` mini-tree (`workflow_graph.py commander register --role sub --parent <main_cmd_id> --manages ...`). The Sub-Commander autonomously handles Slurm monitoring, OOM retries, and syncs, but must run Pattern B blind review and escalate scientific direction, Go/No-Go rejections, and major GPU budget decisions to Main Commander and the user.
 4. **Auxiliary Audit Tags & Clean Workflow Map**: Never add standalone flowchart nodes for intermediate filter/audit subagents. Record blind-review verdicts as auxiliary badges on existing `session` or `merge` nodes via `drive_codex.py mark --event audit --verdict <pass|caution|rework|override> --auditor-session <id> -s "..."` (or `workflow_graph.py audit`), then record terminal `merge`/`park`/`abandon` outcomes cleanly.
 
+## Compute Workload Handoff (Remote / Slurm Tasks)
+
+When dispatching a remote or cluster compute workload through `drive-codex`, keep prompts aligned with the workstation's local compute-scheduling skills (such as `$compute-scheduling` and cluster-specific login/Slurm skills):
+- **Placement First**: For a new workload, ask Codex to invoke the local scheduling skill (`$compute-scheduling`) to compare live host/GPU/queue state and report the placement plan (accelerator, host, partition/QoS, resource request, and rationale) before launching unless execution is already authorized.
+- **Detached Execution (>5 min)**: For runs expected to exceed ~5 minutes, require Codex to launch detached or under Slurm with logs, atomic checkpoints, and a hard wall-time limit, then **end its turn immediately** returning the PID or Job ID, cluster/QoS, run directory, log & checkpoint paths, and exact status command (`squeue`/`sacct`). Never let Codex burn LLM turns polling with `sleep`.
+- **Lifecycle Sync**: Immediately mark the session's workflow node `in_progress` (`drive_codex.py mark --event in_progress --status in_progress`) while remote compute runs, and transition to `merged`/`parked`/`abandoned` only after verifying actual outputs.
+
 ## Operational Guardrails
 
 - **No parallel human/agent writes**: Do not send a `drive-codex send` while the user is actively typing or running a manual turn in the exact same Codex Desktop thread.
