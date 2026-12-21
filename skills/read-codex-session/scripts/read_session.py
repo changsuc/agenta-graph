@@ -85,6 +85,15 @@ def format_ts(epoch: int | None) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def short_session_label(raw: str | None, fallback: str = "(untitled)", max_chars: int = 100) -> str:
+    cleaned = " ".join((raw or "").strip().split())
+    if not cleaned or cleaned.startswith("<send_user_message_question_reply>"):
+        return fallback
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 3)].rstrip() + "..."
+
+
 def query_threads(base: Path, keyword: str | None = None, limit: int = 10) -> list[dict]:
     db_path = latest_state_db(base)
     if not db_path:
@@ -636,7 +645,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     rows = query_threads(base, keyword=args.query, limit=args.limit)
     if rows:
         for row in rows:
-            label = row.get("name") or row.get("title") or "(untitled)"
+            label = short_session_label(row.get("name") or row.get("title"))
             archived = " [archived]" if row.get("archived") else ""
             print(f"{row['id']} | {format_ts(row.get('updated_at'))}{archived} | {label}")
             print(f"  cwd: {row.get('cwd', '')}")
@@ -754,7 +763,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         return 1
 
     data = parse_rollout_full(target, include_noise=args.include_noise, from_line=args.from_line)
-    label = (meta.get("name") or meta.get("title")) if meta else None
+    label = short_session_label(meta.get("name") or meta.get("title"), fallback="") if meta else ""
     header = f"# Session: {label} ({meta['id']})" if (meta and label) else f"# Session File: {target}"
     print(header)
     if meta and meta.get("cwd"):
@@ -803,9 +812,15 @@ def cmd_read(args: argparse.Namespace) -> int:
             lines_out.append(f"  [Tools before #{item.msg_index:02d}]:")
             for t in item.preceding_tools[-8:]:
                 lines_out.append("  " + format_tool_line(t))
-        text, was_trunc, omitted_chars = smart_head_tail_truncate(
-            item.text, cap=per_msg_cap, msg_index=item.msg_index, chunk=args.chunk
-        )
+        if args.user_max_chars > 0 and item.role == "user" and len(item.text) > args.user_max_chars:
+            collapsed = " ".join(item.text.strip().split())
+            preview = collapsed[: args.user_max_chars].rstrip()
+            text = f"{preview}... [user prompt echoed in rollout; {len(item.text) - len(preview)} chars omitted]"
+            was_trunc, omitted_chars = False, 0
+        else:
+            text, was_trunc, omitted_chars = smart_head_tail_truncate(
+                item.text, cap=per_msg_cap, msg_index=item.msg_index, chunk=args.chunk
+            )
         if was_trunc:
             notices.append(
                 f"Message #{item.msg_index:02d} ({item.role.upper()}, L{item.line_no}) was very long ({len(item.text)} chars); "
@@ -848,7 +863,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         return 1
 
     data = parse_rollout_full(target, include_noise=False, from_line=args.from_line)
-    label = (meta.get("name") or meta.get("title") or "(untitled)") if meta else target.name
+    label = short_session_label(meta.get("name") or meta.get("title")) if meta else target.name
     print(f"# Codex Session Summary: {label}")
     if meta:
         print(f"- **ID**: `{meta.get('id')}` | **Updated**: {format_ts(meta.get('updated_at'))}")
@@ -1043,6 +1058,12 @@ def main() -> int:
         type=int,
         default=DEFAULT_SINGLE_MSG_CAP,
         help=f"Max characters per message using head+tail preservation (default: {DEFAULT_SINGLE_MSG_CAP}, 0 = unlimited).",
+    )
+    p_read.add_argument(
+        "--user-max-chars",
+        type=int,
+        default=0,
+        help="Optional compact preview cap for USER messages (e.g. 240 to avoid re-echoing outgoing prompts).",
     )
     p_read.add_argument("--chunk", type=int, default=0, help="1-based chunk index to read middle segments of an oversized message.")
     p_read.add_argument("--show-tools", action="store_true", help="Show tool calls executed before each message.")

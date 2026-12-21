@@ -661,10 +661,13 @@ def read_incremental(
     show_tools: bool = True,
     facts_first: bool = True,
     facts_only: bool = False,
+    user_max_chars: int = 240,
 ) -> str:
     if not os.path.isfile(READ_SESSION_SCRIPT):
         return f"(read_session.py not found at {READ_SESSION_SCRIPT})"
     cmd = ["python3", READ_SESSION_SCRIPT, "read", thread_id, "--from-line", str(from_line)]
+    if user_max_chars > 0:
+        cmd.extend(["--user-max-chars", str(user_max_chars)])
     if show_tools:
         cmd.append("--show-tools")
     if facts_only:
