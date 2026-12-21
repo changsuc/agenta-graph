@@ -56,7 +56,7 @@ function applyBranchColor(element, { wave, shade }) {
   }
 }
 
-function drawNode(svg, row) {
+function drawNode(svg, row, options = {}) {
   const { x, y } = row;
   const terminal = row.kind !== "merge" && row.kind !== "plan" &&
     (row.outcome === "abandoned" || row.outcome === "parked") ? row.outcome : undefined;
@@ -76,6 +76,32 @@ function drawNode(svg, row) {
     title.textContent = "复访此前会话的新阶段（Revisit）";
     arrow.append(title);
     node.append(arrow);
+  }
+  if (row.spinoffs?.length) {
+    const spinoffGroup = svg("g", { class: "workflow-spinoff-arrow" });
+    spinoffGroup.append(
+      svg("rect", {
+        x: x + 7,
+        y: y - 8,
+        width: 16,
+        height: 16,
+        class: "workflow-spinoff-hit",
+      }),
+      svg("path", {
+        class: "workflow-spinoff-path",
+        d: "M " + (x + 8) + " " + y + " H " + (x + 19) + " m -3 -3 l 3 3 -3 3",
+      }),
+    );
+    const spTitle = svg("title");
+    spTitle.textContent = row.spinoffs.length === 1
+      ? "派生独立子项目：" + row.spinoffs[0].label + "（点击跳转）"
+      : "派生 " + row.spinoffs.length + " 个独立子项目：" + row.spinoffs.map(s => s.label).join("、") + "（点击跳转首个）";
+    spinoffGroup.append(spTitle);
+    spinoffGroup.addEventListener("click", event => {
+      event.stopPropagation();
+      options.onJumpSpinoff?.(row.spinoffs[0], row);
+    });
+    node.append(spinoffGroup);
   }
   if (terminal === "abandoned") {
     const d = "M " + (x - 5) + " " + (y - 5) + " l 10 10 M " + (x + 5) + " " + (y - 5) + " l -10 10";
@@ -233,6 +259,17 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
   toggle.append(topRow, element("div", "project-path", project.root));
   heading.append(toggle);
   if (options.actions) heading.append(options.actions);
+  if (workflow.origin) {
+    const originBar = element("div", "workflow-origin-bar");
+    const originLink = button(
+      "← 来自 " + workflow.origin.label + " · " + workflow.origin.nodeId,
+      "link workflow-origin-link",
+      () => options.onJumpOrigin?.(workflow.origin),
+    );
+    originLink.title = "返回来源主项目 " + workflow.origin.label + " 的节点 " + workflow.origin.nodeId;
+    originBar.append(originLink);
+    heading.append(originBar);
+  }
   section.append(heading);
 
   const { block: commanderBlock, commanderItems } = wfPrefs.showCommanders
@@ -315,6 +352,18 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
     }
     row.append(control);
 
+    if (node.spinoffs?.length) {
+      for (const spinoff of node.spinoffs) {
+        const spBtn = button("↗ " + spinoff.label, "badge spinoff-badge", event => {
+          event.stopPropagation();
+          options.onJumpSpinoff?.(spinoff, node);
+        });
+        spBtn.title = "跳转到派生独立子项目 " + spinoff.label + (spinoff.summary ? "\n" + spinoff.summary : "");
+        spBtn.setAttribute("aria-label", "Open spinoff project " + spinoff.label);
+        row.append(spBtn);
+      }
+    }
+
     if (node.opsIds.length) {
       const ops = button("+" + node.opsIds.length + " ops", "badge ops-badge", () => select(node.id, true));
       ops.title = "包含 " + node.opsIds.length + " 个折叠的排障/辅助会话（点击展开查看）";
@@ -332,7 +381,7 @@ export function renderWorkflow(project, { element, svg, button, statusLabel, out
       if (hint.childElementCount) row.append(hint);
     }
 
-    const dot = drawNode(svg, node);
+    const dot = drawNode(svg, node, options);
     dot.addEventListener("click", () => select(node.id));
     drawing.append(dot);
     rows.append(row);

@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { ActiveTiming, displayTitle, firstSentence, mainThread, Outcome, outcomes, phaseTotals, Project, Session, SessionAgent, sessionAgents, timestamp } from "./model";
 
 const nodeKinds = ["plan", "session", "merge", "milestone", "ops"] as const;
@@ -41,6 +41,19 @@ export interface WorkflowCommander {
   turnCount?: number;
 }
 
+export interface WorkflowSpinoff {
+  project: string;
+  label: string;
+  targetNodeId?: string;
+  summary?: string;
+}
+
+export interface WorkflowOrigin {
+  project: string;
+  nodeId: string;
+  label: string;
+}
+
 export interface WorkflowNode extends Partial<ActiveTiming> {
   id: string;
   kind: typeof nodeKinds[number];
@@ -54,6 +67,7 @@ export interface WorkflowNode extends Partial<ActiveTiming> {
   status?: string;
   outcome?: Outcome;
   reviews?: WorkflowReview[];
+  spinoffs?: WorkflowSpinoff[];
   archived?: boolean;
   phaseCount?: number;
   updatedAt?: number;
@@ -69,6 +83,7 @@ export interface WorkflowEdge {
 export interface Workflow {
   source: "explicit" | "inferred";
   updatedAt?: number;
+  origin?: WorkflowOrigin;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   commanders?: WorkflowCommander[];
@@ -187,12 +202,31 @@ export async function readWorkflow(root: string, warnings: string[]): Promise<Wo
           });
         }
       }
+      const spinoffs: WorkflowSpinoff[] = [];
+      if (Array.isArray(node.spinoffs)) {
+        for (const rawSpinoff of node.spinoffs) {
+          const item = record(rawSpinoff);
+          const rawProject = nonempty(item.project);
+          if (!rawProject) {
+            warnings.push(file + ": ignored invalid spinoff entry on " + id);
+            continue;
+          }
+          const resolvedProject = resolve(root, rawProject);
+          spinoffs.push({
+            project: resolvedProject,
+            label: nonempty(item.label) ?? basename(resolvedProject),
+            targetNodeId: nonempty(item.target_node_id ?? item.targetNodeId),
+            summary: nonempty(item.summary),
+          });
+        }
+      }
       return {
         id, title: displayTitle(title) || id, kind, ...(agent ? { agent } : {}),
         ...(nonempty(node.model) ? { model: nonempty(node.model) } : {}),
         stage: nonempty(node.stage),
         sessionId: nonempty(node.session_id), phases, status: nonempty(node.status), outcome,
         ...(reviews.length ? { reviews } : {}),
+        ...(spinoffs.length ? { spinoffs } : {}),
         summary: typeof node.summary === "string" && node.summary.trim() ? node.summary : undefined,
       };
     });
@@ -232,9 +266,26 @@ export async function readWorkflow(root: string, warnings: string[]): Promise<Wo
         });
       }
     }
+    let origin: WorkflowOrigin | undefined;
+    if (data.origin !== undefined) {
+      const rawOrigin = record(data.origin);
+      const rawProject = nonempty(rawOrigin.project);
+      const nodeId = nonempty(rawOrigin.node_id ?? rawOrigin.nodeId);
+      if (rawProject && nodeId) {
+        const resolvedProject = resolve(root, rawProject);
+        origin = {
+          project: resolvedProject,
+          nodeId,
+          label: nonempty(rawOrigin.label) ?? basename(resolvedProject),
+        };
+      } else {
+        warnings.push(file + ": ignored invalid origin metadata");
+      }
+    }
     const updatedAt = timestamp(data.updated_at);
     return {
       source: "explicit",
+      ...(origin ? { origin } : {}),
       nodes,
       edges,
       ...(commanders.length ? { commanders } : {}),
@@ -651,5 +702,7 @@ export function layoutWorkflow(workflow: Workflow, order: WorkflowOrder = "chron
     const track = tracks.get(edge) ?? nodeTracks.get(edge.from)!;
     return { ...edge, ...track, path: edgePath(from.x, from.y, x(track.lane), to.x, to.y) };
   });
-  return { rows, lines, width: x(maxLane) + gutter, height: rows.length * workflowRowHeight, rowHeight: workflowRowHeight, unattachedOps };
+  const hasSpinoffs = rows.some(row => (row.spinoffs?.length ?? 0) > 0);
+  const rightGutter = gutter + (hasSpinoffs ? 10 : 0);
+  return { rows, lines, width: x(maxLane) + rightGutter, height: rows.length * workflowRowHeight, rowHeight: workflowRowHeight, unattachedOps };
 }

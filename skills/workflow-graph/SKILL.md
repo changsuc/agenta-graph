@@ -144,7 +144,28 @@ python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py todo li
 python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py todo done --project "/path/to/project" --id "todo-1"
 ```
 
-### 8. Manage Commander (Agy) Sessions (`commanders` in `workflow.json`)
+### 8. Spawn an Independent Sub-Project Workflow Tree (`spawn-project`)
+When a research/engineering direction graduates into an independent sub-project (not just a method fork within the same DAG), use `spawn-project` to create a sibling workspace directory following the `<NN>-<k>-<slug>` auto-increment convention (e.g. `04-betaNet` → `04-1-mf-infomap`, `04-2-force2elec`, `04-3-...`; `07-fractional_dft` → `07-2-errsh_next`, `07-3-er_dftu_pbc`, `07-4-...`), initialize its own `.agy-codex/workflow.json` with an `origin` back-link, and attach a clickable outward `spinoffs[]` link on the parent node:
+```bash
+# Auto-create sibling folder <NN>-<k>-<slug>, initialize child workflow.json, and link bidirectionally
+python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py spawn-project \
+  --project "/path/to/04-betaNet" \
+  --from-node "m8-1" \
+  --slug "mf-infomap" \
+  --title "P0-多精度信息熵图谱独立课题" \
+  --summary "从主线派生的独立子课题"
+
+# Or bind an already-existing sibling sub-project without overwriting its nodes
+python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py spawn-project \
+  --project "/path/to/04-betaNet" \
+  --from-node "m8-1" \
+  --dir-name "04-1-mf-infomap" \
+  --bind-existing \
+  --summary "绑定既有独立子课题"
+```
+- In the VS Code `Workflow Map`, the source node displays an outward arrow beside its dot plus clickable `↗ <label>` badge(s); clicking automatically opens the child project (if not already open) and jumps to its root node, while the child project header displays a clickable `← 来自 <parent> · <node_id>` back-link.
+
+### 9. Manage Commander (Agy) Sessions (`commanders` in `workflow.json`)
 Track orchestrating Agy sessions as a separate commander mini-tree above the Workflow Map (`✦` active main commander, `✧` active sub-commander, muted `✦` retired). Registering a new `main` commander automatically retires the previous active `main` commander and links it as `parent_id`; active ownership of each workflow node is strictly unique across active commanders:
 - **When to Register vs. Not Hijack `main`**:
   - When you load `workflow-graph` to actively orchestrate a project's `workflow.json`, check whether your current `Conversation ID` is already listed in `commanders` (`workflow_graph.py commander list --project ...`).

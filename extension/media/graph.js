@@ -550,6 +550,16 @@ function renderWorkflowProject(project, showSource) {
         else collapsedProjects.delete(project.root);
         saveViewOptions();
       },
+      onJumpSpinoff: spinoff => vscode.postMessage({
+        type: "jumpProjectWorkflow",
+        targetRoot: spinoff.project,
+        nodeId: spinoff.targetNodeId,
+      }),
+      onJumpOrigin: origin => vscode.postMessage({
+        type: "jumpProjectWorkflow",
+        targetRoot: origin.project,
+        nodeId: origin.nodeId,
+      }),
     },
   );
   const workflowNodes = new Map(project.workflow.nodes.map(node => [node.id, node]));
@@ -573,7 +583,8 @@ function applyWorkflowFocus() {
     if (!node) continue;
     const searchable = [project.label, node.id, node.title, node.stage, node.summary, node.status,
       node.outcome, node.outcome?.replace("_", "-"),
-      ...(node.reviews ?? []).flatMap(r => [r.verdict, r.reviewer, r.summary])].join(" ").toLowerCase();
+      ...(node.reviews ?? []).flatMap(r => [r.verdict, r.reviewer, r.summary]),
+      ...(node.spinoffs ?? []).flatMap(s => [s.label, s.summary])].join(" ").toLowerCase();
     const dimmed = (activeWorkflow && !node.active) || !terms.every(term => searchable.includes(term));
     row.classList.toggle("dimmed", dimmed);
     dot.classList.toggle("dimmed", dimmed);
@@ -664,6 +675,26 @@ function workflowContext(selection, node, isOps, hasSession) {
         revList.append(item);
       }
       content.push(detailSection("Blind Audit / Filter (" + node.reviews.length + ")", revList));
+    }
+
+    if (node.spinoffs?.length) {
+      const spList = element("ul", "workflow-links spinoff-detail-list");
+      for (const sp of node.spinoffs) {
+        const item = element("li", "spinoff-detail-item");
+        const head = element("div", "spinoff-detail-head");
+        head.append(
+          button("↗ " + sp.label, "link spinoff-detail-link", () => vscode.postMessage({
+            type: "jumpProjectWorkflow",
+            targetRoot: sp.project,
+            nodeId: sp.targetNodeId,
+          })),
+        );
+        if (sp.targetNodeId) head.append(element("span", "badge", sp.targetNodeId));
+        item.append(head);
+        if (sp.summary) item.append(element("p", "spinoff-detail-summary", sp.summary));
+        spList.append(item);
+      }
+      content.push(detailSection("Spinoff sub-projects (" + node.spinoffs.length + ")", spList));
     }
 
     const upstream = element("ul", "workflow-links");

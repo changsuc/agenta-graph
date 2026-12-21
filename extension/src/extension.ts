@@ -710,6 +710,34 @@ export function activate(context: vscode.ExtensionContext): void {
       mode = "workflow";
       focus = { mode: "workflow", root: project.root, nodeId: message.nodeId };
       showGraph();
+    } else if (message.type === "jumpProjectWorkflow" && typeof message.targetRoot === "string" && message.targetRoot) {
+      const targetRoot = resolve(message.targetRoot);
+      try {
+        const info = await stat(targetRoot);
+        if (!info.isDirectory()) {
+          void vscode.window.showWarningMessage("Target project path is not a directory: " + targetRoot);
+          return;
+        }
+      } catch {
+        void vscode.window.showWarningMessage("Target project directory not found: " + targetRoot);
+        return;
+      }
+      if (!activeRoots().includes(targetRoot)) {
+        await saveManagedProjects(openManagedProject(managedProjects, targetRoot));
+      } else if (!snapshot?.projects.some(item => item.root === targetRoot)) {
+        await refresh(true);
+      }
+      const project = snapshot?.projects.find(item => item.root === targetRoot);
+      if (!project?.workflow?.nodes.length) {
+        void vscode.window.showWarningMessage("No Workflow Map found in " + basename(targetRoot) + ".");
+        return;
+      }
+      const requested = typeof message.nodeId === "string" ? message.nodeId : undefined;
+      const matched = requested && project.workflow.nodes.some(node => node.id === requested) ? requested : undefined;
+      const resolvedNodeId = matched ?? layoutWorkflow(project.workflow, order).rows[0]?.id ?? project.workflow.nodes[0].id;
+      mode = "workflow";
+      focus = { mode: "workflow", root: project.root, nodeId: resolvedNodeId };
+      showGraph();
     } else if (message.type === "copyText" && typeof message.text === "string" && message.text) {
       await vscode.env.clipboard.writeText(message.text);
       if (message.notify) {

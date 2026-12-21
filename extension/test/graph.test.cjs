@@ -1792,3 +1792,134 @@ test("normalizes UI settings, filters workflow badges/sections by settings, and 
   assert.equal(rawSaved.feishu.secret, "top-secret");
   assert.equal(rawSaved.min_turn_seconds, 45);
 });
+
+test("reads spinoffs/origin from workflow.json and renders outward arrow, inline badges, and origin back-link", async t => {
+  const baseDir = await mkdtemp(join(tmpdir(), "agy-codex-spinoff-"));
+  t.after(() => rm(baseDir, { recursive: true, force: true }));
+  const parentRoot = join(baseDir, "04-betaNet");
+  const childRoot1 = join(baseDir, "04-1-mf-infomap");
+  const childRoot2 = join(baseDir, "04-2-force2elec");
+  await mkdir(join(parentRoot, ".agy-codex"), { recursive: true });
+  await mkdir(join(childRoot1, ".agy-codex"), { recursive: true });
+
+  await writeFile(join(parentRoot, ".agy-codex", "workflow.json"), JSON.stringify({
+    version: 1,
+    nodes: [
+      { id: "P0", kind: "plan", title: "Master Plan" },
+      {
+        id: "m8-1",
+        kind: "milestone",
+        title: "Milestone Spawn Point",
+        spinoffs: [
+          { project: "../04-1-mf-infomap", label: "04-1-mf-infomap", target_node_id: "P0", summary: "InfoMap sub-project" },
+          { project: "../04-2-force2elec", summary: "Force2Elec sub-project" },
+          { label: "missing-project-ignored" },
+        ],
+      },
+    ],
+    edges: [{ from: "P0", to: "m8-1", kind: "flow" }],
+  }), "utf8");
+
+  await writeFile(join(childRoot1, ".agy-codex", "workflow.json"), JSON.stringify({
+    version: 1,
+    origin: { project: "../04-betaNet", node_id: "m8-1", label: "04-betaNet" },
+    nodes: [{ id: "P0", kind: "plan", title: "P0-InfoMap Plan" }],
+    edges: [],
+  }), "utf8");
+
+  const parentWarnings = [];
+  const parentWf = await readWorkflow(parentRoot, parentWarnings);
+  assert.equal(parentWarnings.length, 1);
+  assert.match(parentWarnings[0], /ignored invalid spinoff entry/);
+  const spawnNode = parentWf.nodes.find(n => n.id === "m8-1");
+  assert.equal(spawnNode.spinoffs.length, 2);
+  assert.equal(spawnNode.spinoffs[0].project, resolve(childRoot1));
+  assert.equal(spawnNode.spinoffs[0].label, "04-1-mf-infomap");
+  assert.equal(spawnNode.spinoffs[0].targetNodeId, "P0");
+  assert.equal(spawnNode.spinoffs[1].project, resolve(childRoot2));
+  assert.equal(spawnNode.spinoffs[1].label, "04-2-force2elec");
+
+  const childWarnings = [];
+  const childWf = await readWorkflow(childRoot1, childWarnings);
+  assert.deepEqual(childWarnings, []);
+  assert.deepEqual(childWf.origin, {
+    project: resolve(parentRoot),
+    nodeId: "m8-1",
+    label: "04-betaNet",
+  });
+
+  const parentLayout = layoutWorkflow(parentWf);
+  const childLayout = layoutWorkflow(childWf);
+  assert.ok(parentLayout.width > childLayout.width, "spinoff layout should reserve right gutter for outward arrow");
+
+  const { renderWorkflow } = await import("../media/workflow.js");
+  const makeEl = (tag, className = "", text = "") => {
+    const listeners = {};
+    const el = {
+      tag, className, textContent: String(text), children: [], attributes: {}, dataset: {}, style: {}, listeners,
+      classList: {
+        add(...c) { el.className = [...new Set([...el.className.split(" ").filter(Boolean), ...c])].join(" "); },
+        contains(c) { return el.className.split(" ").includes(c); },
+        toggle(c, f) { const has = el.classList.contains(c); const next = f ?? !has; if (next && !has) el.classList.add(c); if (!next && has) el.className = el.className.split(" ").filter(x => x !== c).join(" "); return next; },
+      },
+      append(...nodes) { el.children.push(...nodes); },
+      setAttribute(k, v) { el.attributes[k] = String(v); },
+      addEventListener(type, fn) { (listeners[type] ??= []).push(fn); },
+      click() { for (const fn of listeners.click ?? []) fn({ stopPropagation() {} }); },
+      get childElementCount() { return el.children.length; },
+    };
+    return el;
+  };
+  const helpers = {
+    element: makeEl,
+    svg: (tag, attrs = {}) => { const e = makeEl(tag, attrs.class ?? ""); e.attributes = attrs; return e; },
+    button: (text, cls, onClick) => { const b = makeEl("button", cls, text); if (onClick) b.addEventListener("click", onClick); return b; },
+    statusLabel: s => makeEl("span", "badge", s),
+    outcomeLabel: o => makeEl("span", "badge", o),
+    timeLabel: t => { const e = makeEl("time", "", String(t)); e.title = String(t); return e; },
+    countLabel: (n, u) => n + " " + u + (n === 1 ? "" : "s"),
+    durationLabel: () => makeEl("span", "row-duration", "1m"),
+    createUnreadDot: () => makeEl("span", "unread-dot"),
+  };
+
+  const jumpedSpinoffs = [];
+  const parentRendered = renderWorkflow(
+    { root: parentRoot, label: "04-betaNet", workflow: parentWf, layout: parentLayout },
+    helpers,
+    () => {},
+    false,
+    { onJumpSpinoff: sp => jumpedSpinoffs.push(sp) },
+  );
+  const m8Item = parentRendered.items.find(it => it.node.id === "m8-1");
+  const spinoffArrow = m8Item.dot.children.find(c => c.className === "workflow-spinoff-arrow");
+  assert.ok(spinoffArrow, "source node dot should render outward spinoff SVG arrow");
+  spinoffArrow.click();
+  assert.equal(jumpedSpinoffs.length, 1);
+  assert.equal(jumpedSpinoffs[0].project, resolve(childRoot1));
+
+  const spinoffBadges = m8Item.row.children.filter(c => c.className.includes("spinoff-badge"));
+  assert.equal(spinoffBadges.length, 2);
+  assert.equal(spinoffBadges[0].textContent, "↗ 04-1-mf-infomap");
+  assert.equal(spinoffBadges[1].textContent, "↗ 04-2-force2elec");
+  spinoffBadges[1].click();
+  assert.equal(jumpedSpinoffs.length, 2);
+  assert.equal(jumpedSpinoffs[1].project, resolve(childRoot2));
+
+  const jumpedOrigins = [];
+  const childRendered = renderWorkflow(
+    { root: childRoot1, label: "04-1-mf-infomap", workflow: childWf, layout: childLayout },
+    helpers,
+    () => {},
+    false,
+    { onJumpOrigin: orig => jumpedOrigins.push(orig) },
+  );
+  const heading = childRendered.section.children.find(c => c.className.includes("workflow-heading"));
+  const originBar = heading.children.find(c => c.className === "workflow-origin-bar");
+  assert.ok(originBar, "child project header should render origin back-link bar");
+  const originBtn = originBar.children[0];
+  assert.equal(originBtn.textContent, "← 来自 04-betaNet · m8-1");
+  originBtn.click();
+  assert.equal(jumpedOrigins.length, 1);
+  assert.equal(jumpedOrigins[0].project, resolve(parentRoot));
+  assert.equal(jumpedOrigins[0].nodeId, "m8-1");
+});

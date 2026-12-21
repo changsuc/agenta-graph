@@ -228,6 +228,19 @@ def validate_data(data: Dict[str, Any]) -> Tuple[bool, List[str]]:
                         )
                     if not rv.get("summary") or not isinstance(rv.get("summary"), str):
                         errors.append(f"node '{nid}' reviews[{ri}] missing string summary")
+        spinoffs = n.get("spinoffs")
+        if spinoffs is not None:
+            if not isinstance(spinoffs, list):
+                errors.append(f"node '{nid}' spinoffs must be a list")
+            else:
+                for si, sp in enumerate(spinoffs):
+                    if not isinstance(sp, dict):
+                        errors.append(f"node '{nid}' spinoffs[{si}] is not an object")
+                        continue
+                    if not sp.get("project") or not isinstance(sp.get("project"), str):
+                        errors.append(f"node '{nid}' spinoffs[{si}] missing string project")
+                    if sp.get("target_node_id") is not None and not isinstance(sp.get("target_node_id"), str):
+                        errors.append(f"node '{nid}' spinoffs[{si}] target_node_id must be a string")
 
     adj: Dict[str, List[str]] = defaultdict(list)
     indeg: Dict[str, int] = {nid: 0 for nid in node_ids}
@@ -300,6 +313,16 @@ def validate_data(data: Dict[str, Any]) -> Tuple[bool, List[str]]:
             for c in commanders:
                 if isinstance(c, dict) and c.get("parent_id") and c["parent_id"] not in cmd_ids:
                     errors.append(f"commander '{c.get('id')}' references unknown parent_id '{c['parent_id']}'")
+
+    origin = data.get("origin")
+    if origin is not None:
+        if not isinstance(origin, dict):
+            errors.append("origin must be an object")
+        else:
+            if not origin.get("project") or not isinstance(origin.get("project"), str):
+                errors.append("origin missing string project")
+            if not origin.get("node_id") or not isinstance(origin.get("node_id"), str):
+                errors.append("origin missing string node_id")
 
     return len(errors) == 0, errors
 
@@ -709,6 +732,118 @@ def cmd_audit(args: argparse.Namespace) -> None:
     print(f"ATTACHED REVIEW '{entry['id']}' ({entry['verdict']}) -> node '{node['id']}' in {saved}")
 
 
+def next_sibling_dir_name(parent_dir: str, slug: str) -> str:
+    """Compute next sibling sub-project directory name using <NN>-<k>-<slug> auto-increment convention."""
+    clean_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", slug.strip()).strip("-")
+    if not clean_slug:
+        sys.exit(f"ERROR: Invalid --slug '{slug}'")
+    parent_path = Path(os.path.abspath(parent_dir))
+    base = parent_path.name
+    workspace_root = parent_path.parent
+    m = re.match(r"^(\d+(?:-\d+)*)-(.+)$", base)
+    prefix = m.group(1) if m else base
+    pattern = re.compile(rf"^{re.escape(prefix)}-(\d+)(?:-|$)")
+    max_k = 0
+    if workspace_root.exists():
+        for entry in workspace_root.iterdir():
+            hit = pattern.match(entry.name)
+            if hit:
+                max_k = max(max_k, int(hit.group(1)))
+    return f"{prefix}-{max_k + 1}-{clean_slug}"
+
+
+def cmd_spawn_project(args: argparse.Namespace) -> None:
+    """Create (or bind) a sibling sub-project with its own Workflow Map and bidirectional spinoff/origin links."""
+    parent_abs = Path(os.path.abspath(args.project))
+    parent_data = load_workflow(str(parent_abs))
+    src_node = find_node(parent_data, args.from_node)
+    if not src_node:
+        sys.exit(f"ERROR: Source node not found: {args.from_node}")
+
+    if args.dir_name:
+        new_dir_name = args.dir_name.strip()
+        if not new_dir_name or "/" in new_dir_name or "\\" in new_dir_name or new_dir_name in (".", ".."):
+            sys.exit(f"ERROR: Invalid --dir-name '{args.dir_name}' (must be a single sibling folder name)")
+    else:
+        if not args.slug:
+            sys.exit("ERROR: Provide --slug (or --dir-name) for the new sibling sub-project")
+        new_dir_name = next_sibling_dir_name(str(parent_abs), args.slug)
+
+    child_abs = parent_abs.parent / new_dir_name
+    child_wf = workflow_path(str(child_abs))
+    rel_to_child = f"../{new_dir_name}"
+    rel_to_parent = f"../{parent_abs.name}"
+
+    if child_wf.exists() and not args.bind_existing:
+        sys.exit(
+            f"ERROR: Sub-project workflow already exists at {child_wf}. "
+            "Pass --bind-existing to link it without overwriting its nodes."
+        )
+
+    child_abs.mkdir(parents=True, exist_ok=True)
+    origin_entry: Dict[str, Any] = {
+        "project": rel_to_parent,
+        "node_id": src_node["id"],
+        "label": parent_abs.name,
+    }
+
+    if child_wf.exists():
+        child_data = load_workflow(str(child_abs))
+        child_data["origin"] = origin_entry
+        target_node_id = args.root_id or (child_data["nodes"][0]["id"] if child_data["nodes"] else "P0")
+    else:
+        target_node_id = args.root_id or "P0"
+        root_title = (args.title or f"{target_node_id}-{args.slug or new_dir_name}").strip()
+        root_node: Dict[str, Any] = {
+            "id": target_node_id,
+            "kind": "plan",
+            "title": root_title,
+            "stage": "Plan",
+        }
+        if args.summary:
+            root_node["summary"] = args.summary.strip()
+        child_data = {
+            "version": 1,
+            "project": str(child_abs),
+            "origin": origin_entry,
+            "nodes": [root_node],
+            "edges": [],
+        }
+
+    ok_child, errs_child = validate_data(child_data)
+    if not ok_child:
+        sys.exit("ERROR: Child workflow validation failed:\n  - " + "\n  - ".join(errs_child))
+    saved_child = save_workflow(str(child_abs), child_data)
+
+    spinoff_entry: Dict[str, Any] = {
+        "project": rel_to_child,
+        "label": (args.label or new_dir_name).strip(),
+        "target_node_id": target_node_id,
+    }
+    if args.summary:
+        spinoff_entry["summary"] = args.summary.strip()
+
+    spinoffs: List[Dict[str, Any]] = src_node.setdefault("spinoffs", [])
+    replaced = False
+    for idx, existing in enumerate(spinoffs):
+        if isinstance(existing, dict) and existing.get("project") == rel_to_child:
+            spinoffs[idx] = spinoff_entry
+            replaced = True
+            break
+    if not replaced:
+        spinoffs.append(spinoff_entry)
+
+    ok_parent, errs_parent = validate_data(parent_data)
+    if not ok_parent:
+        sys.exit("ERROR: Parent workflow validation failed:\n  - " + "\n  - ".join(errs_parent))
+    saved_parent = save_workflow(str(parent_abs), parent_data)
+
+    print(f"SPAWNED SUB-PROJECT: {child_abs}")
+    print(f"CHILD WORKFLOW: {saved_child}")
+    print(f"PARENT WORKFLOW: {saved_parent}")
+    print(f"LINKED SPINOFF: {parent_abs.name} ({src_node['id']}) -> {new_dir_name} ({target_node_id})")
+
+
 def cmd_show(args: argparse.Namespace) -> None:
     path = workflow_path(args.project)
     if not path.exists():
@@ -716,6 +851,10 @@ def cmd_show(args: argparse.Namespace) -> None:
         return
     data = load_workflow(args.project)
     print(f"Workflow: {data.get('project')} ({len(data['nodes'])} nodes, {len(data['edges'])} edges)")
+    origin = data.get("origin")
+    if isinstance(origin, dict) and origin.get("project"):
+        olabel = origin.get("label") or origin.get("project")
+        print(f"Origin: <- {olabel} ({origin.get('project')}) @ {origin.get('node_id')}")
     print("\nNodes:")
     for n in data["nodes"]:
         sid = f" session={n['session_id'][:8]}" if n.get("session_id") else ""
@@ -728,8 +867,14 @@ def cmd_show(args: argparse.Namespace) -> None:
         stage = f"[{n['stage']}] " if n.get("stage") else ""
         reviews = n.get("reviews") or []
         rev_tag = f" [audit:{reviews[-1]['verdict']}×{len(reviews)}]" if reviews else ""
+        spinoffs = n.get("spinoffs") or []
+        sp_tag = (
+            " [spinoff: " + ", ".join(str(s.get("label") or s.get("project")) for s in spinoffs if isinstance(s, dict)) + "]"
+            if spinoffs
+            else ""
+        )
         summary = f" — {n['summary']}" if n.get("summary") else ""
-        print(f"  - {n['id']} ({n['kind']}): {agent}{stage}{n['title']}{sid}{rev_tag}{summary}")
+        print(f"  - {n['id']} ({n['kind']}): {agent}{stage}{n['title']}{sid}{rev_tag}{sp_tag}{summary}")
     print("\nEdges:")
     for e in data["edges"]:
         lbl = f" ({e['label']})" if e.get("label") else ""
@@ -1027,6 +1172,21 @@ def main() -> None:
     p_aud.add_argument("--id", help="Optional review entry ID (defaults to rev-N)")
     p_aud.add_argument("--replace", action="store_true", help="Replace existing review entry with same --id")
     p_aud.set_defaults(func=cmd_audit)
+
+    p_sp = sub.add_parser(
+        "spawn-project",
+        help="Create (or bind) an independent sibling sub-project Workflow Map tree linked from a node",
+    )
+    p_sp.add_argument("--project", required=True, help="Parent project root directory")
+    p_sp.add_argument("--from-node", required=True, help="Source node ID (or session ID) in parent workflow")
+    p_sp.add_argument("--slug", help="Short sub-project slug (auto-numbered as <NN>-<k>-<slug>)")
+    p_sp.add_argument("--dir-name", help="Optional explicit sibling directory name (overrides --slug numbering)")
+    p_sp.add_argument("--title", help="Starter root node title in child workflow (default: P0-<slug>)")
+    p_sp.add_argument("--root-id", help="Starter root node ID in child workflow (default: P0)")
+    p_sp.add_argument("--label", help="Compact badge label shown on parent node (default: sibling directory name)")
+    p_sp.add_argument("--summary", help="1-sentence summary for the spinoff sub-project")
+    p_sp.add_argument("--bind-existing", action="store_true", help="Link an existing sibling workflow.json without overwriting its nodes")
+    p_sp.set_defaults(func=cmd_spawn_project)
 
     p_show = sub.add_parser("show", help="Display the workflow graph")
     p_show.add_argument("--project", required=True)
