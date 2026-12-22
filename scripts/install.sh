@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-SKILLS=(read-codex-session audit-codex drive-codex drive-agy workflow-graph)
+SKILLS=(read-codex-session read-agy-session audit-codex drive-codex drive-agy workflow-graph)
 CODEX_SKILLS=(audit-agy)
 HOOK_SRC="$REPO_ROOT/hooks/notify_user.py"
 HOOK_DST="$GEMINI_CONFIG/hooks/notify_user.py"
