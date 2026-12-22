@@ -28,12 +28,15 @@ agenta-graph/
 │   └── test/                   # Automated unit & live-workspace tests
 ├── skills/                     # Antigravity (Agy) skills -> ~/.gemini/config/skills/
 │   ├── read-codex-session/     # Facts-first/facts-only slicing & incremental Codex readout
+│   ├── read-agy-session/       # Antigravity App <-> agy CLI/TUI transcript sync & CLI bridge
 │   ├── audit-codex/            # Three-way neutral supervisor & stateless blind-review protocol
-│   ├── drive-codex/            # Drive Codex Desktop sessions, reply to questions, dispatch reviews
+│   ├── drive-codex/            # Drive Codex exec/Desktop sessions, reply to questions, dispatch reviews
 │   ├── drive-agy/              # Launch/resume/summarize Agy (Gemini/Claude) sessions & subagents
-│   └── workflow-graph/         # Maintain workflow.json, reviews[], todo.json, and Commanders
+│   ├── workflow-graph/         # Maintain workflow.json, spinoffs, reviews[], todo.json, and Commanders
+│   └── project-workspace-setup/# Paired local + remote project container, worktree & AGENTS.md setup
 ├── codex-skills/               # OpenAI Codex skills -> ~/.codex/skills/
-│   └── audit-agy/              # Plain-language independent auditor for Agy (Gemini) sessions
+│   ├── audit-agy/              # Plain-language independent auditor for Agy (Gemini) sessions
+│   └── project-workspace-setup/# Paired local + remote workspace, Git worktree & SSH layout setup
 ├── hooks/
 │   ├── notify_user.py          # Antigravity & VS Code notification hook (macOS + Feishu)
 │   └── notify.example.json     # Sanitized configuration template (copy to ~/.gemini/config/notify.json)
