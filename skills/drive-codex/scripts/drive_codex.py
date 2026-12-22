@@ -20,12 +20,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 _SKILLS_ROOT = Path(__file__).resolve().parents[2]
 _LOCAL_READ_SESSION = _SKILLS_ROOT / "read-codex-session" / "scripts" / "read_session.py"
@@ -771,28 +772,183 @@ def _exec_log_path(project_dir: str, prefix: str) -> Path:
     return base / f"{prefix}_{stamp}.jsonl"
 
 
+def _terminate_process_group(pid: int, grace: float = 3.0) -> None:
+    """Send SIGTERM then SIGKILL to a detached process group without hanging on inherited pipes."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            return
+    deadline = time.monotonic() + max(0.2, grace)
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _extract_exec_error_tail(log_path: Path, max_chars: int = 800) -> str:
+    """Return non-JSON stderr/error lines (or raw tail) from an exec log file."""
+    if not log_path.exists():
+        return ""
+    raw = log_path.read_text(encoding="utf-8", errors="replace")
+    non_json: List[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
+                    non_json.append(s)
+                continue
+            except Exception:
+                pass
+        non_json.append(line)
+    text = "\n".join(non_json).strip() or raw.strip()
+    return text[-max_chars:]
+
+
 def run_codex_exec_sync(
     cmd: List[str],
     prompt: str,
     cwd: str,
-    timeout: int = 600,
-) -> Tuple[Optional[str], int, str]:
-    """Run `codex exec` / `codex exec resume` synchronously, returning (thread_id, returncode, stderr)."""
-    try:
-        p = subprocess.run(
+    timeout: int = 1800,
+    idle_timeout: int = 600,
+    kill_on_timeout: bool = False,
+    project_dir: Optional[str] = None,
+    prefix: str = "exec",
+    rollout_path: str = "",
+    poll: float = 1.0,
+) -> Dict[str, Any]:
+    """Run `codex exec` / `codex exec resume` in a detached process group and monitor its log/rollout stream.
+
+    - Redirects stdout/stderr to a log file (eliminating pipe-EOF hangs on timeout/kill).
+    - Tracks real activity (exec log + rollout file growth): only kills on true stall (`idle_timeout`).
+    - On wall-clock `timeout`, leaves an actively working process running in the background by default
+      (`status="still_running"`) unless `kill_on_timeout=True`.
+    """
+    log_path = _exec_log_path(project_dir or cwd, prefix)
+    prompt_path = log_path.with_suffix(".prompt.txt")
+    prompt_path.write_text(prompt, encoding="utf-8")
+    with open(prompt_path, "r", encoding="utf-8") as fin, open(log_path, "w", encoding="utf-8") as fout:
+        proc = subprocess.Popen(
             cmd,
-            input=prompt,
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout if timeout > 0 else None,
+            stdin=fin,
+            stdout=fout,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
-        err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
-        return _parse_thread_id_from_jsonl(out), 124, err.strip()
-    tid = _parse_thread_id_from_jsonl(p.stdout or "")
-    return tid, p.returncode, (p.stderr or "").strip()
+
+    started = time.monotonic()
+    last_activity = started
+    last_log_size = 0
+    last_rollout_size = os.path.getsize(rollout_path) if (rollout_path and os.path.exists(rollout_path)) else 0
+    tid: Optional[str] = None
+    active_rollout = rollout_path
+    sleep_step = max(0.1, min(1.0, float(poll or 1.0)))
+
+    while True:
+        now = time.monotonic()
+        if log_path.exists():
+            try:
+                cur_log_size = log_path.stat().st_size
+            except OSError:
+                cur_log_size = last_log_size
+            if cur_log_size != last_log_size:
+                last_log_size = cur_log_size
+                last_activity = now
+                if not tid:
+                    tid = _parse_thread_id_from_jsonl(log_path.read_text(encoding="utf-8", errors="replace"))
+                    if tid and not active_rollout:
+                        info = lookup_thread_in_db(tid, retries=1, delay=0.0)
+                        if info and info.get("rollout_path"):
+                            active_rollout = info["rollout_path"]
+                            if os.path.exists(active_rollout):
+                                last_rollout_size = os.path.getsize(active_rollout)
+
+        if active_rollout and os.path.exists(active_rollout):
+            try:
+                cur_r_size = os.path.getsize(active_rollout)
+            except OSError:
+                cur_r_size = last_rollout_size
+            if cur_r_size != last_rollout_size:
+                last_rollout_size = cur_r_size
+                last_activity = now
+
+        rc = proc.poll()
+        if rc is not None:
+            if not tid and log_path.exists():
+                tid = _parse_thread_id_from_jsonl(log_path.read_text(encoding="utf-8", errors="replace"))
+            err = _extract_exec_error_tail(log_path) if rc != 0 else ""
+            return {
+                "thread_id": tid,
+                "returncode": rc,
+                "status": "done" if rc == 0 else f"exec_error({rc})",
+                "pid": proc.pid,
+                "exec_log": str(log_path),
+                "stderr": err,
+            }
+
+        if idle_timeout > 0 and (now - last_activity) >= idle_timeout:
+            _terminate_process_group(proc.pid)
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            if not tid and log_path.exists():
+                tid = _parse_thread_id_from_jsonl(log_path.read_text(encoding="utf-8", errors="replace"))
+            return {
+                "thread_id": tid,
+                "returncode": 124,
+                "status": "idle_timeout",
+                "pid": proc.pid,
+                "exec_log": str(log_path),
+                "stderr": f"No output or rollout activity for {idle_timeout}s; terminated process group {proc.pid}.",
+            }
+
+        if timeout > 0 and (now - started) >= timeout:
+            if not tid and log_path.exists():
+                tid = _parse_thread_id_from_jsonl(log_path.read_text(encoding="utf-8", errors="replace"))
+            if kill_on_timeout:
+                _terminate_process_group(proc.pid)
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                return {
+                    "thread_id": tid,
+                    "returncode": 124,
+                    "status": "timeout",
+                    "pid": proc.pid,
+                    "exec_log": str(log_path),
+                    "stderr": f"Exceeded wall-clock timeout {timeout}s; terminated process group {proc.pid}.",
+                }
+            return {
+                "thread_id": tid,
+                "returncode": 124,
+                "status": "still_running",
+                "pid": proc.pid,
+                "exec_log": str(log_path),
+                "stderr": "",
+            }
+
+        time.sleep(0.25 if (now - started) < 10.0 else sleep_step)
 
 
 def spawn_codex_exec_detached(
@@ -914,22 +1070,55 @@ def cmd_send(args: argparse.Namespace) -> None:
             print(f"Next incremental read: --from-line {start_lines + 1}")
             return
 
-        _, rc, err = run_codex_exec_sync(cmd, message, cwd=cwd, timeout=args.timeout)
+        res = run_codex_exec_sync(
+            cmd,
+            message,
+            cwd=cwd,
+            timeout=args.timeout,
+            idle_timeout=getattr(args, "idle_timeout", 600),
+            kill_on_timeout=getattr(args, "kill_on_timeout", False),
+            project_dir=cwd,
+            prefix=f"resume_{tid[:8]}",
+            rollout_path=rollout,
+            poll=getattr(args, "poll", 1.0),
+        )
+        rc = res["returncode"]
+        err = res["stderr"]
+        exec_pid = res["pid"]
+        exec_log = res["exec_log"]
         total_lines = count_lines(rollout)
-        status = "task_complete" if rc == 0 else ("timeout" if rc == 124 else f"exec_error({rc})")
+        if rc == 0:
+            status = "task_complete"
+            ledger_status = "done"
+        elif res["status"] == "still_running":
+            status = "still_running"
+            ledger_status = "running"
+        else:
+            status = res["status"]
+            ledger_status = status
         if err and rc != 0:
             print(f"EXEC_STDERR: {err[:600]}", file=sys.stderr)
-        append_graph_event(cwd, {
-            "event": "turn_done",
-            "thread_id": tid,
-            "parent_id": "agy-main",
-            "branch": args.branch or tid[:8],
-            "title": safe_thread_title(thread["title"]),
-            "status": "done" if rc == 0 else status,
-            "source": "exec",
-            "summary": f"lines {start_lines + 1}..{total_lines}",
-            "rollout_path": rollout,
-        })
+        if status == "still_running":
+            print(
+                f"STILL_RUNNING: thread={tid} | pid={exec_pid} | exec_log={exec_log} "
+                f"(still active after {args.timeout}s; left running in background — "
+                f"resume waiting via: drive_codex.py watch {tid} --from-line {start_lines + 1})",
+                file=sys.stderr,
+            )
+        else:
+            append_graph_event(cwd, {
+                "event": "turn_done",
+                "thread_id": tid,
+                "parent_id": "agy-main",
+                "branch": args.branch or tid[:8],
+                "title": safe_thread_title(thread["title"]),
+                "status": ledger_status,
+                "source": "exec",
+                "summary": f"lines {start_lines + 1}..{total_lines}",
+                "rollout_path": rollout,
+                "pid": exec_pid,
+                "exec_log": exec_log,
+            })
         print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
         print("=== INCREMENTAL OUTPUT ===")
         print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
@@ -1050,13 +1239,37 @@ def cmd_new(args: argparse.Namespace) -> None:
             ok = True
             status = "running"
         else:
-            new_tid, rc, err = run_codex_exec_sync(cmd, raw_prompt, cwd=project_dir, timeout=args.timeout)
+            res = run_codex_exec_sync(
+                cmd,
+                raw_prompt,
+                cwd=project_dir,
+                timeout=args.timeout,
+                idle_timeout=getattr(args, "idle_timeout", 600),
+                kill_on_timeout=getattr(args, "kill_on_timeout", False),
+                project_dir=project_dir,
+                prefix="exec",
+                poll=getattr(args, "poll", 1.0),
+            )
+            new_tid = res["thread_id"]
+            rc = res["returncode"]
+            err = res["stderr"]
+            exec_pid = res["pid"]
+            exec_log = res["exec_log"]
             if err and rc != 0:
                 print(f"EXEC_STDERR: {err[:800]}", file=sys.stderr)
             if not new_tid:
-                sys.exit(f"ERROR: `codex exec` exited with code {rc} without emitting thread.started.\n{err[:800]}")
+                sys.exit(f"ERROR: `codex exec` exited with code {rc} without emitting thread.started (log={exec_log}).\n{err[:800]}")
             ok = rc == 0
-            status = "done" if rc == 0 else ("timeout" if rc == 124 else f"exec_error({rc})")
+            if res["status"] == "still_running":
+                status = "running"
+                print(
+                    f"STILL_RUNNING: thread={new_tid} | pid={exec_pid} | exec_log={exec_log} "
+                    f"(still active after {args.timeout}s; left running in background — "
+                    f"resume waiting via: drive_codex.py watch {new_tid} --from-line 1)",
+                    file=sys.stderr,
+                )
+            else:
+                status = res["status"]
 
         new_thread = lookup_thread_in_db(new_tid) or {
             "id": new_tid,
@@ -1892,6 +2105,8 @@ def cmd_review(args: argparse.Namespace) -> None:
             thinking=args.thinking,
             no_wait=args.no_wait,
             timeout=args.timeout,
+            idle_timeout=args.idle_timeout,
+            kill_on_timeout=args.kill_on_timeout,
             start_timeout=args.start_timeout,
             auto_open=args.auto_open,
             poll=args.poll,
@@ -1918,6 +2133,8 @@ def cmd_review(args: argparse.Namespace) -> None:
             no_wait_new=args.no_wait,
             allow_async_questions=getattr(args, "allow_async_questions", False),
             timeout=args.timeout,
+            idle_timeout=args.idle_timeout,
+            kill_on_timeout=args.kill_on_timeout,
             start_timeout=args.start_timeout,
             auto_open=args.auto_open,
             poll=args.poll,
@@ -1959,7 +2176,9 @@ def main() -> None:
     p_send.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort override when resuming an exec thread")
     p_send.add_argument("--cwd", help="Optional CWD filter when resolving @latest or keyword")
     p_send.add_argument("--no-wait", action="store_true", help="Queue asynchronously without waiting for completion")
-    p_send.add_argument("--timeout", type=int, default=600, help="Wait timeout in seconds (default: 600)")
+    p_send.add_argument("--timeout", type=int, default=1800, help="Wall-clock wait timeout in seconds (default: 1800; 0 = unlimited)")
+    p_send.add_argument("--idle-timeout", type=int, default=600, help="Kill exec only if completely silent for this many seconds (default: 600; 0 = disabled)")
+    p_send.add_argument("--kill-on-timeout", action="store_true", help="Terminate exec process group on wall-clock --timeout instead of leaving it running")
     p_send.add_argument("--start-timeout", type=int, default=20, help="Fast-fail seconds when queue --resume warns and no rollout activity starts (0 to disable, default: 20)")
     p_send.add_argument("--auto-open", action="store_true", help="On macOS, open codex://threads/<id> if queue --resume emits a warning")
     p_send.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
@@ -1985,7 +2204,9 @@ def main() -> None:
     p_new.add_argument("--launcher", default="@latest", help="Launcher Desktop session (UUID, title keyword, or @latest)")
     p_new.add_argument("--no-wait-new", action="store_true", help="Return new threadId without waiting for its first turn")
     p_new.add_argument("--allow-async-questions", action="store_true", help="Do not inject the no-popup convention into the initial prompt")
-    p_new.add_argument("--timeout", type=int, default=600, help="Wait timeout in seconds (default: 600)")
+    p_new.add_argument("--timeout", type=int, default=1800, help="Wall-clock wait timeout in seconds (default: 1800; 0 = unlimited)")
+    p_new.add_argument("--idle-timeout", type=int, default=600, help="Kill exec only if completely silent for this many seconds (default: 600; 0 = disabled)")
+    p_new.add_argument("--kill-on-timeout", action="store_true", help="Terminate exec process group on wall-clock --timeout instead of leaving it running")
     p_new.add_argument("--start-timeout", type=int, default=20, help="Fast-fail seconds when launcher queue --resume warns and no rollout activity starts (0 to disable, default: 20)")
     p_new.add_argument("--auto-open", action="store_true", help="On macOS, open codex://threads/<launcher_id> if queue --resume emits a warning")
     p_new.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
@@ -2041,7 +2262,7 @@ def main() -> None:
     p_reply.add_argument("--no-wait", action="store_true", help="Return without waiting for turn completion after delivery check")
     p_reply.add_argument("--delivery-timeout", type=float, default=6.0, help="Seconds to verify reply actually landed in rollout (0 to skip, default: 6.0)")
     p_reply.add_argument("--force", action="store_true", help="Re-queue even if this question was already recorded as queued_mid_turn")
-    p_reply.add_argument("--timeout", type=int, default=600, help="Wait timeout in seconds (default: 600)")
+    p_reply.add_argument("--timeout", type=int, default=1800, help="Wait timeout in seconds (default: 1800)")
     p_reply.add_argument("--start-timeout", type=int, default=20, help="Fast-fail seconds on queue --resume warning (default: 20)")
     p_reply.add_argument("--auto-open", action="store_true", help="On macOS, open codex://threads/<id> if queue --resume warns or reply is queued mid-turn")
     p_reply.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
@@ -2079,7 +2300,9 @@ def main() -> None:
     p_rev.add_argument("--launcher", default="@latest", help="Launcher Desktop session when spawning a new review session")
     p_rev.add_argument("--no-wait", action="store_true", help="Return immediately without waiting for Codex's review")
     p_rev.add_argument("--allow-async-questions", action="store_true", help="Do not inject the no-popup convention when spawning a new review session")
-    p_rev.add_argument("--timeout", type=int, default=600)
+    p_rev.add_argument("--timeout", type=int, default=1800, help="Wall-clock wait timeout in seconds (default: 1800; 0 = unlimited)")
+    p_rev.add_argument("--idle-timeout", type=int, default=600, help="Kill exec only if completely silent for this many seconds (default: 600; 0 = disabled)")
+    p_rev.add_argument("--kill-on-timeout", action="store_true", help="Terminate exec process group on wall-clock --timeout instead of leaving it running")
     p_rev.add_argument("--start-timeout", type=int, default=30)
     p_rev.add_argument("--auto-open", action="store_true", help="Auto-open codex://threads/<id> on macOS if queue --resume warns")
     p_rev.add_argument("--poll", type=float, default=1.5)
