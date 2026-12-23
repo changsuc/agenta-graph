@@ -79,6 +79,8 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py new \
 - **Sandbox Mode (`--sandbox`)**: Defaults to `auto` (`--approve-for-me`, automatic review + `workspace-write`). Use `--sandbox read-only` (default for `review`), `workspace-write`, or `danger-full-access` when needed.
 - **Desktop Mode No-Popup Convention**: When `--desktop` is used, `drive_codex.py new` automatically appends `[指挥官协作约定]` prohibiting mid-turn `request_user_input_async` popups (opt out with `--allow-async-questions`).
 - Pass `--no-wait-new` when the initial task is long-running and you want the new `threadId` back immediately (in `exec` mode, launches detached and returns as soon as `thread.started` emits `thread_id`).
+- On `new`, `send`, and `review`, pass `--commander <id_or_conversation_id>` to assign ownership explicitly. Otherwise the active commander matching `ANTIGRAVITY_CONVERSATION_ID` is used. Missing or unregistered callers fall back to the active main while preserving existing active ownership. Automatic linking applies only to existing workflow nodes.
+- Use `new --compute` or `send --compute` for compute work. Both inject the four-line compute dispatch contract and return asynchronously. `new --compute` defaults to `--workflow-outcome in_progress`. Async `new` prints up to five `NEXT_PARALLEL_CANDIDATES` from outstanding todos and independent unresolved branches whenever available.
 - **Non-Destructive Wait & Idle Timeout (`--timeout` / `--idle-timeout`)**: `new` / `send` / `review` run `codex exec` in a detached process group writing to `.agy-codex/exec_logs/*.jsonl` with a default wall-clock wait of **`--timeout 1800` (30 min; `0` = unlimited)** and **`--idle-timeout 600` (10 min of complete silence)**. Only a truly stalled process (zero log/rollout activity for `--idle-timeout`) is terminated; if `--timeout` elapses while Codex is still actively working, `drive_codex.py` returns `STATUS: still_running` (exit code `2`) with `PID` + `exec_log` and leaves Codex running in the background so you can resume waiting via `drive_codex.py watch <tid>` (pass `--kill-on-timeout` to force-kill on wall-clock timeout).
 - Optional `--workflow-*` flags (`--workflow-node`, `--workflow-from`, `--workflow-kind`, `--workflow-stage`, `--workflow-edge`, `--workflow-outcome`, `--workflow-summary`) automatically register the new session in `<project>/.agy-codex/workflow.json` (via the `workflow-graph` skill) so the VS Code `Workflow Map` updates in real time. Pass `--workflow-outcome in_progress` for ongoing or long-running cluster tasks.
 - **Unified Session Naming**: Always format `--title` and `--workflow-node` according to the `workflow-graph` depth-algebra standard (`P0`, `s0.1`, `s1-1`, `s2-2-1`, `s2-2.1`, `m1`, `m2`, `ops-1`): `-k` = parallel fork (depth `+1`), `.k` = sequential continuation (depth `+0`), `m` = merge (depth `-1`), and never emit concurrent `.1` and `-1` from the same node.
@@ -129,7 +131,11 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py reply "<uuid>
 # Background watcher: exits immediately on any unanswered question or turn completion to wake Agy up
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py watch \
   --project "/path/to/project" --events question,complete --timeout 3600
+
+# Resume from the cursor printed by new/send, including events already written
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py watch "<uuid>" --from-line <N>
 ```
+- `--from-line` is inclusive and 1-based. The default `0` starts completion monitoring at the current end and still reports unanswered questions. Use the printed cursor to avoid missing a fast completion before the watcher starts.
 - **Honest Mid-Turn Queue Detection (`STATUS: queued_mid_turn`, exit code `4`)**: Because `codex queue --resume` appends to the Follow-up Queue and cannot call `turn/steer` on a running turn, `drive_codex.py reply` checks the rollout for up to `--delivery-timeout` seconds (default `6s`) to verify whether `<send_user_message_question_reply>` actually landed.
   - If delivered, it records `question_replied` (`delivered: true`) and proceeds to wait for turn completion.
   - If the thread is still mid-turn and the reply stays in the Follow-up Queue, `reply` records `question_reply_queued` (`delivered: false`), prints `STATUS: queued_mid_turn` with an `open "codex://threads/<id>"` hint (click `↪ 引导` to steer immediately, or wait for the current turn to end), and exits `4` instead of hanging or falsely reporting success.
@@ -176,6 +182,17 @@ When dispatching a remote or cluster compute workload through `drive-codex`, kee
 - **Placement First**: For a new workload, ask Codex to invoke the local scheduling skill (`$compute-scheduling`) to compare live host/GPU/queue state and report the placement plan (accelerator, host, partition/QoS, resource request, and rationale) before launching unless execution is already authorized.
 - **Detached Execution (>5 min)**: For runs expected to exceed ~5 minutes, require Codex to launch detached or under Slurm with logs, atomic checkpoints, and a hard wall-time limit, then **end its turn immediately** returning the PID or Job ID, cluster/QoS, run directory, log & checkpoint paths, and exact status command (`squeue`/`sacct`). Never let Codex burn LLM turns polling with `sleep`.
 - **Lifecycle Sync**: Immediately mark the session's workflow node `in_progress` (`drive_codex.py mark --event in_progress --status in_progress`) while remote compute runs, and transition to `merged`/`parked`/`abandoned` only after verifying actual outputs.
+
+Use the standard-library watchdog instead of manual polling loops. Run it as a background command and wake on exit:
+
+```bash
+python3 ~/.gemini/config/skills/drive-codex/scripts/watch_job.py \
+  --host <ssh_host> --slurm <job_id> --progress-file /path/to/progress.log
+python3 ~/.gemini/config/skills/drive-codex/scripts/watch_job.py \
+  --pid <pid> --progress-cmd 'wc -l < progress.csv' --timeout 600
+```
+
+Omit `--host` for local jobs. Defaults are a 30-second poll, 1800-second watch deadline (`0` unlimited), three unchanged progress intervals (`--stall-checks 0` disables), three consecutive failed SSH polls, and a 20-second hard probe timeout. Progress files are measured in bytes; when both progress sources are supplied, a change in either resets the stall counter. Slurm progress is checked while any allocation is `RUNNING`, `COMPLETING`, or `STAGE_OUT`. Queued or suspended allocations reset the stall counter when no allocation is active. Exit codes are `0 completed`, `1 failed` (job or probe command failure), `2 timeout`, `3 stalled`, and `4 ssh_error`. Slurm completion is checked through accounting, including array allocations. A PID check reports disappearance only. If both Slurm and PID are supplied, completion requires both to end. Watchdog exits leave the monitored job untouched.
 
 ## Operational Guardrails
 

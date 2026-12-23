@@ -17,10 +17,14 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -181,15 +185,17 @@ def sync_workflow_node(
     if proc.stdout.strip():
         print(f"WORKFLOW: {proc.stdout.strip()}")
 
-    # Link to active main commander if present
+    # Attribute existing, unowned worker nodes to the caller.
     link_proc = subprocess.run(
         [
             sys.executable,
             WORKFLOW_GRAPH_SCRIPT,
             "commander", "link",
             "--project", os.path.abspath(project_dir),
-            "--id", "@active-main",
+            "--id", "@caller",
             "--manages", nid,
+            "--keep-existing-active",
+            "--existing-nodes-only",
         ],
         capture_output=True,
         text=True,
@@ -197,6 +203,33 @@ def sync_workflow_node(
     if link_proc.returncode == 0 and link_proc.stdout.strip() and not link_proc.stdout.strip().startswith("("):
         print(f"WORKFLOW: {link_proc.stdout.strip()}")
     return nid
+
+
+def terminate_agy_process_group(proc: subprocess.Popen, grace: float = 3.0) -> None:
+    """Terminate the detached group, including descendants that outlive its leader."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.poll()
+        return
+
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        print(f"WARN: Process group {proc.pid} received SIGKILL but its leader has not exited yet.", file=sys.stderr)
 
 
 def run_agy_print(
@@ -208,8 +241,10 @@ def run_agy_print(
     mode: Optional[str] = None,
     dangerously_skip_permissions: bool = False,
     add_dirs: Optional[List[str]] = None,
-    timeout: int = 600,
+    timeout: int = 1800,
+    kill_on_timeout: bool = False,
 ) -> Dict[str, Any]:
+    """Run an Agy turn with persistent logs and a non-destructive wait deadline."""
     agy = find_agy_bin()
     cmd = [agy]
     if resume_id:
@@ -226,18 +261,42 @@ def run_agy_print(
         cmd += ["--add-dir", os.path.abspath(extra_dir)]
     cmd += ["-p", prompt, "--output-format", "json"]
 
-    proc = subprocess.run(
-        cmd,
-        cwd=os.path.abspath(project_dir),
-        capture_output=True,
-        text=True,
-        timeout=timeout if timeout > 0 else None,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        sys.exit(f"ERROR: agy exited with code {proc.returncode}: {detail[:800]}")
+    log_dir = Path(project_dir).resolve() / ".agy-codex" / "agy_exec_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    prefix = f"agy_{stamp}_{uuid.uuid4().hex[:8]}"
+    stdout_path = log_dir / f"{prefix}.stdout.log"
+    stderr_path = log_dir / f"{prefix}.stderr.log"
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=os.path.abspath(project_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+            close_fds=True,
+        )
 
-    raw = proc.stdout.strip()
+    try:
+        proc.wait(timeout=timeout if timeout > 0 else None)
+    except subprocess.TimeoutExpired:
+        if proc.poll() is None:
+            if kill_on_timeout:
+                terminate_agy_process_group(proc)
+            return {
+                "timed_out": True,
+                "status": "timeout" if kill_on_timeout else "still_running",
+                "pid": proc.pid,
+                "log_path": str(stdout_path),
+                "stderr_log_path": str(stderr_path),
+            }
+
+    raw = stdout_path.read_text(encoding="utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        detail = stderr_path.read_text(encoding="utf-8", errors="replace").strip() or raw
+        sys.exit(f"ERROR: agy exited with code {proc.returncode}: {detail[:800]}\nLOG_PATH: {stdout_path}\nSTDERR_LOG_PATH: {stderr_path}")
+
     # Parse last JSON object if any preamble appeared
     parsed: Optional[Dict[str, Any]] = None
     try:
@@ -247,13 +306,40 @@ def run_agy_print(
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
                 try:
-                    parsed = json.loads(line)
-                    break
+                    candidate = json.loads(line)
+                    if isinstance(candidate, dict) and candidate.get("conversation_id"):
+                        parsed = candidate
+                        break
                 except json.JSONDecodeError:
                     continue
     if not isinstance(parsed, dict) or not parsed.get("conversation_id"):
-        sys.exit(f"ERROR: Could not parse JSON output from agy CLI:\n{raw[:800]}")
+        sys.exit(f"ERROR: Could not parse JSON output from agy CLI:\n{raw[:800]}\nLOG_PATH: {stdout_path}\nSTDERR_LOG_PATH: {stderr_path}")
     return parsed
+
+
+def report_agy_timeout(result: Dict[str, Any], timeout: int, conversation_id: Optional[str] = None) -> None:
+    pid = result["pid"]
+    log_path = result["log_path"]
+    stderr_path = result["stderr_log_path"]
+    if conversation_id:
+        print(f"CONVERSATION_ID: {conversation_id}")
+    print(f"PID: {pid}")
+    print(f"LOG_PATH: {log_path}")
+    print(f"STDERR_LOG_PATH: {stderr_path}")
+    if result["status"] == "still_running":
+        print(f"STILL_RUNNING: PID={pid} | LOG_PATH={log_path} | wall-clock timeout {timeout}s; continuing in background.")
+        watcher = _SKILLS_ROOT / "drive-codex" / "scripts" / "watch_job.py"
+        print("WATCH_CMD: " + shlex.join([sys.executable, str(watcher), "--pid", str(pid), "--stall-checks", "0"]))
+        print("HINT: Wait for the current PID to exit before resuming the conversation.")
+    else:
+        print(f"TIMEOUT: PID={pid} | LOG_PATH={log_path} | termination requested for the process group after {timeout}s.")
+    print("LOG_CMD: " + shlex.join(["tail", "-n", "20", log_path, stderr_path]))
+    if conversation_id:
+        print("RESUME_CMD: " + shlex.join(["agy", "--resume", conversation_id]))
+    else:
+        print("RESUME_HINT: Read the conversation_id from the JSON in LOG_PATH, then run agy --resume <conversation_id>.")
+    print(f"STATUS: {result['status']}")
+    sys.exit(2)
 
 
 def decode_arg_str(value: Any) -> str:
@@ -533,12 +619,58 @@ def detect_latest_model(conversation_id: str) -> str:
         return ""
 
 
+def register_subcmd(
+    project_dir: str, title: str, conversation_id: Optional[str] = None,
+    commander_id: Optional[str] = None, parent: Optional[str] = None,
+    manages: Optional[List[str]] = None, summary: Optional[str] = None,
+) -> None:
+    cmd = [sys.executable, WORKFLOW_GRAPH_SCRIPT, "commander", "register",
+           "--project", project_dir, "--title", title, "--role", "sub"]
+    for flag, value in (("--conversation-id", conversation_id), ("--id", commander_id),
+                        ("--parent", parent), ("--summary", summary)):
+        if value:
+            cmd.extend([flag, value])
+    if manages:
+        cmd.extend(["--manages", *manages])
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode:
+        sys.exit(f"ERROR: Sub-Commander registration failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    print(proc.stdout.strip(), flush=True)
+
+
+def cmd_register_subcmd(args: argparse.Namespace) -> None:
+    register_subcmd(os.path.abspath(args.project), args.title, args.conversation_id,
+                    args.id, args.parent, args.manages, args.summary)
+
+
 def cmd_new(args: argparse.Namespace) -> None:
     project_dir = os.path.abspath(args.project)
     if not os.path.isdir(project_dir):
         sys.exit(f"ERROR: Project directory does not exist: {project_dir}")
     prompt = read_prompt_arg(args.prompt, args.prompt_file, args.stdin)
     title = (args.title or clean_user_text(prompt)[:80] or "Agy session").strip()
+
+    subcmd_id = None
+    subcmd_manages = getattr(args, "subcmd_manages", None)
+    if getattr(args, "subcmd", False):
+        if args.no_workflow:
+            sys.exit("ERROR: --subcmd requires workflow registration.")
+        find_agy_bin()
+        # Reserve the commander before the first turn can dispatch workers. The
+        # CLI returns its conversation ID only after the turn completes.
+        subcmd_id = f"sub-{uuid.uuid4().hex[:12]}"
+        register_subcmd(project_dir, title, commander_id=subcmd_id,
+                        manages=subcmd_manages, summary=args.workflow_summary)
+        contract = (
+            "[Sub-Commander Contract]\n"
+            "Own this branch end to end: coding, multi-GPU tests and watch_job.py monitoring; stay within its scope.\n"
+            f"If your conversation ID is available, bind it via drive_agy.py register-subcmd --id {subcmd_id} (include --project, --conversation-id and --title); pass --commander {subcmd_id} to every drive_codex.py new/send/review.\n"
+            "On completion, report concise verified conclusions and file paths.\n"
+            "Escalate only scientific direction changes, No-Go decisions or major budget adjustments to Main-Cmd."
+        )
+        prompt = contract + "\n\n" + prompt
+    elif subcmd_manages:
+        sys.exit("ERROR: --subcmd-manages requires --subcmd.")
 
     res = run_agy_print(
         project_dir=project_dir,
@@ -549,7 +681,17 @@ def cmd_new(args: argparse.Namespace) -> None:
         dangerously_skip_permissions=args.dangerously_skip_permissions,
         add_dirs=args.add_dir,
         timeout=args.timeout,
+        kill_on_timeout=getattr(args, "kill_on_timeout", False),
     )
+    if res.get("timed_out"):
+        if subcmd_id:
+            print(f"SUBCMD_ID: {subcmd_id}")
+            print("BIND_CMD: " + shlex.join([
+                sys.executable, str(Path(__file__).resolve()), "register-subcmd",
+                "--project", project_dir, "--conversation-id", "<conversation_id_from_log>",
+                "--title", title, "--id", subcmd_id,
+            ]))
+        report_agy_timeout(res, args.timeout)
     cid = str(res["conversation_id"])
     status = str(res.get("status") or "SUCCESS")
     response = str(res.get("response") or "").strip()
@@ -560,7 +702,9 @@ def cmd_new(args: argparse.Namespace) -> None:
     append_graph_event(project_dir, "spawn", cid, title=title, status="running", summary=prompt[:240], branch=args.branch or "", model=model)
     append_graph_event(project_dir, "turn_done", cid, title=title, status="done" if status == "SUCCESS" else "aborted", summary=summary, model=model)
 
-    if not args.no_workflow:
+    if subcmd_id:
+        register_subcmd(project_dir, title, conversation_id=cid, commander_id=subcmd_id, summary=summary or None)
+    elif not args.no_workflow:
         sync_workflow_node(
             project_dir=project_dir,
             conversation_id=cid,
@@ -607,7 +751,12 @@ def cmd_send(args: argparse.Namespace) -> None:
         dangerously_skip_permissions=args.dangerously_skip_permissions,
         add_dirs=args.add_dir,
         timeout=args.timeout,
+        kill_on_timeout=getattr(args, "kill_on_timeout", False),
     )
+    if res.get("timed_out"):
+        if res["status"] == "timeout" and os.path.isdir(project_dir):
+            append_graph_event(project_dir, "turn_done", cid, status="aborted", summary=f"Wall-clock timeout after {args.timeout}s; process group termination requested.")
+        report_agy_timeout(res, args.timeout, conversation_id=cid)
     status = str(res.get("status") or "SUCCESS")
     response = str(res.get("response") or "").strip()
     dur = res.get("duration_seconds")
@@ -771,8 +920,11 @@ def main() -> None:
     p_new.add_argument("--mode", choices=("accept-edits", "auto", "plan"), default="accept-edits")
     p_new.add_argument("--dangerously-skip-permissions", action="store_true")
     p_new.add_argument("--add-dir", action="append", help="Extra directory to add to workspace")
-    p_new.add_argument("--timeout", type=int, default=600)
+    p_new.add_argument("--timeout", type=int, default=1800, help="Wall-clock wait in seconds (default: 1800; 0 = unlimited)")
+    p_new.add_argument("--kill-on-timeout", action="store_true", help="Terminate the process group on wall-clock timeout instead of leaving it running")
     p_new.add_argument("--no-workflow", action="store_true", help="Do not auto-register in workflow.json")
+    p_new.add_argument("--subcmd", action="store_true", help="Launch a branch Sub-Commander instead of a worker node")
+    p_new.add_argument("--subcmd-manages", nargs="+", help="Initial workflow nodes managed by the Sub-Commander")
     p_new.add_argument("--workflow-node")
     p_new.add_argument("--workflow-from", nargs="+")
     p_new.add_argument("--workflow-kind", default="session", choices=("plan", "session", "milestone", "ops"))
@@ -794,7 +946,8 @@ def main() -> None:
     p_send.add_argument("--mode", choices=("accept-edits", "auto", "plan"))
     p_send.add_argument("--dangerously-skip-permissions", action="store_true")
     p_send.add_argument("--add-dir", action="append")
-    p_send.add_argument("--timeout", type=int, default=600)
+    p_send.add_argument("--timeout", type=int, default=1800, help="Wall-clock wait in seconds (default: 1800; 0 = unlimited)")
+    p_send.add_argument("--kill-on-timeout", action="store_true", help="Terminate the process group on wall-clock timeout instead of leaving it running")
     p_send.set_defaults(func=cmd_send)
 
     p_reg = sub.add_parser("register-subagent", help="Register a native invoke_subagent conversationId on Workflow Map")
@@ -810,6 +963,16 @@ def main() -> None:
     p_reg.add_argument("--workflow-outcome", default="in_progress", choices=("in_progress", "merged", "rework", "parked", "abandoned"))
     p_reg.add_argument("--workflow-summary")
     p_reg.set_defaults(func=cmd_register_subagent)
+
+    p_subcmd = sub.add_parser("register-subcmd", help="Register an existing Agy conversation as a Sub-Commander")
+    p_subcmd.add_argument("--project", required=True)
+    p_subcmd.add_argument("--conversation-id", required=True)
+    p_subcmd.add_argument("--title", required=True)
+    p_subcmd.add_argument("--id")
+    p_subcmd.add_argument("--parent", help="Parent commander ID (defaults to active main)")
+    p_subcmd.add_argument("--manages", nargs="+")
+    p_subcmd.add_argument("--summary")
+    p_subcmd.set_defaults(func=cmd_register_subcmd)
 
     p_read = sub.add_parser("read", help="Compact readout of an Agy transcript.jsonl")
     p_read.add_argument("conversation_id")

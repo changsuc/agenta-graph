@@ -48,6 +48,12 @@ NO_POPUP_PROTOCOL_NOTE = (
     "`request_user_input_async` 或 `request_user_input` 弹窗（外部队列无法在运行中 steer 弹窗，会导致回复阻塞）；"
     "请先完成当前无歧义工作后直接结束本轮回复，并在回复末尾用清晰选项列出待确认问题，等待下一轮消息继续执行。"
 )
+COMPUTE_DISPATCH_CONTRACT = (
+    "[Compute Dispatch Contract]\n"
+    "Before launch, estimate total runtime, check live GPU/CPU capacity and partition limits, and split independent cases for parallel execution.\n"
+    "Give heavy compute and remote commands hard timeouts and observable progress; monitor with watch_job.py.\n"
+    "For work over 5 minutes, launch detached with checkpoints and immediately end this turn with JobID/PID, log and checkpoint paths, and a status command."
+)
 CODEX_CONFIG_PATH = os.path.expanduser("~/.codex/config.toml")
 
 
@@ -220,18 +226,77 @@ def run_workflow_sync(args_list: List[str]) -> None:
         print(f"WORKFLOW_WARN: {err}", file=sys.stderr)
 
 
-def auto_link_active_commander(project_dir: str, node_or_session_id: str) -> None:
+def auto_link_active_commander(project_dir: str, node_or_session_id: str, commander_id: Optional[str] = None) -> None:
     if not project_dir or not node_or_session_id:
         return
     wf_path = Path(project_dir) / ".agy-codex" / "workflow.json"
     if not wf_path.exists():
         return
+    keep_existing = False
+    if not commander_id:
+        caller = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        registered = None
+        if caller:
+            try:
+                data = json.loads(wf_path.read_text(encoding="utf-8"))
+                registered = next((c for c in (data.get("commanders") or []) if c.get("conversation_id") == caller and c.get("status") == "active"), None)
+            except (OSError, ValueError) as exc:
+                print(f"WORKFLOW_WARN: Could not resolve caller: {exc}", file=sys.stderr)
+        commander_id = caller if registered else "@active-main"
+        keep_existing = not registered or registered.get("role") == "main"
     run_workflow_sync([
         "commander", "link",
         "--project", os.path.abspath(project_dir),
-        "--id", "@active-main",
+        "--id", commander_id,
         "--manages", node_or_session_id,
-    ])
+        "--existing-nodes-only",
+    ] + (["--keep-existing-active"] if keep_existing else []))
+
+
+def print_parallel_candidates(project_dir: str, node_id: str, session_id: str) -> None:
+    meta = Path(project_dir) / ".agy-codex"
+    try:
+        workflow = json.loads((meta / "workflow.json").read_text(encoding="utf-8")) if (meta / "workflow.json").exists() else {}
+        todos = json.loads((meta / "todo.json").read_text(encoding="utf-8")) if (meta / "todo.json").exists() else {}
+    except (OSError, ValueError) as exc:
+        print(f"WORKFLOW_WARN: Could not read parallel candidates: {exc}", file=sys.stderr)
+        return
+
+    nodes = workflow.get("nodes", [])
+    edges = [e for e in workflow.get("edges", []) if e.get("kind") != "ref"]
+    # The current branch and its downstream dependencies cannot advance independently.
+    excluded = {node_id} | {n["id"] for n in nodes if n.get("session_id") == session_id}
+    while True:
+        downstream = {e["to"] for e in edges if e["from"] in excluded}
+        if downstream <= excluded:
+            break
+        excluded.update(downstream)
+
+    candidates = []
+    represented = set()
+    blocked = set()
+    for item in todos.get("items", []):
+        linked = item.get("workflow_node_id")
+        if item.get("status") == "blocked" and linked:
+            blocked.add(linked)
+        if item.get("status") not in ("todo", "doing") or linked in excluded or item.get("session_id") == session_id:
+            continue
+        candidates.append(f"todo {item['id']} [{item['status']}]: {item['title']}")
+        if linked:
+            represented.add(linked)
+
+    non_leaves = {e["from"] for e in edges}
+    for node in nodes:
+        nid = node["id"]
+        if nid in excluded or nid in represented or nid in blocked or node.get("status") in ("blocked", "done"):
+            continue
+        outcome = node.get("outcome")
+        if outcome in ("in_progress", "rework") or (not outcome and nid not in non_leaves):
+            candidates.append(f"node {nid} [{outcome or 'unresolved'}]: {node['title']}")
+    if candidates:
+        print("NEXT_PARALLEL_CANDIDATES:")
+        for candidate in candidates[:5]:
+            print("  - " + " ".join(candidate.split())[:180])
 
 
 def fmt_ts(ts: Optional[int]) -> str:
@@ -1037,6 +1102,9 @@ def cmd_list(args: argparse.Namespace) -> None:
 def cmd_send(args: argparse.Namespace) -> None:
     codex = find_codex_bin()
     message = load_text_arg(args.message, args.message_file, args.stdin, "--message / --message-file / --stdin")
+    if getattr(args, "compute", False):
+        args.no_wait = True
+        message += "\n\n" + COMPUTE_DISPATCH_CONTRACT
     thread = resolve_desktop_thread(args.target, cwd_filter=args.cwd)
     tid = thread["id"]
     rollout = thread["rollout_path"]
@@ -1060,7 +1128,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             **({"model": req_model} if req_model else {}),
             **({"thinking": req_thinking} if req_thinking else {}),
         })
-        auto_link_active_commander(cwd, tid)
+        auto_link_active_commander(cwd, tid, getattr(args, "commander", None))
         if args.no_wait:
             _, pid, exec_log = spawn_codex_exec_detached(
                 cmd, message, cwd=cwd, project_dir=cwd, prefix=f"resume_{tid[:8]}", wait_for_thread_id=False
@@ -1068,6 +1136,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             print(f"EXEC_RESUMED_DETACHED -> thread={tid} | pid={pid} | cwd={cwd} | start_line={start_lines}")
             print(f"EXEC_LOG: {exec_log}")
             print(f"Next incremental read: --from-line {start_lines + 1}")
+            print(f"WATCH_CMD: drive_codex.py watch {tid} --from-line {start_lines + 1}")
             return
 
         res = run_codex_exec_sync(
@@ -1148,10 +1217,11 @@ def cmd_send(args: argparse.Namespace) -> None:
         "summary": message.strip().replace("\n", " ")[:160],
         "rollout_path": rollout,
     })
-    auto_link_active_commander(thread["cwd"], tid)
+    auto_link_active_commander(thread["cwd"], tid, getattr(args, "commander", None))
 
     if args.no_wait:
         print(f"Next incremental read: --from-line {start_lines + 1}")
+        print(f"WATCH_CMD: drive_codex.py watch {tid} --from-line {start_lines + 1}")
         return
 
     effective_start_timeout = args.start_timeout if (warn and args.start_timeout > 0) else None
@@ -1209,12 +1279,19 @@ def cmd_send(args: argparse.Namespace) -> None:
 def cmd_new(args: argparse.Namespace) -> None:
     codex = find_codex_bin()
     raw_prompt = load_text_arg(args.prompt, args.prompt_file, args.stdin, "--prompt / --prompt-file / --stdin")
+    compute = getattr(args, "compute", False)
+    if compute:
+        args.no_wait_new = True
+        if args.workflow_outcome is None:
+            args.workflow_outcome = "in_progress"
     project_dir = os.path.abspath(args.project)
     req_model = (getattr(args, "model", None) or "").strip() or None
     req_thinking = (getattr(args, "thinking", None) or "").strip() or None
     use_desktop = getattr(args, "desktop", False)
 
     if not use_desktop:
+        if compute:
+            raw_prompt += "\n\n" + COMPUTE_DISPATCH_CONTRACT
         sandbox = getattr(args, "sandbox", "auto") or "auto"
         cmd = build_exec_new_cmd(codex, project_dir, model=req_model, thinking=req_thinking, sandbox=sandbox)
         exec_log = None
@@ -1342,7 +1419,10 @@ def cmd_new(args: argparse.Namespace) -> None:
                 if args.workflow_edge_label:
                     wf_cmd += ["--edge-label", args.workflow_edge_label]
             run_workflow_sync(wf_cmd)
-            auto_link_active_commander(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}")
+            auto_link_active_commander(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}", getattr(args, "commander", None))
+        if args.no_wait_new:
+            print(f"WATCH_CMD: drive_codex.py watch {new_tid} --from-line 1")
+            print_parallel_candidates(project_dir, args.workflow_node or f"s-{new_tid[:8]}", new_tid)
         if not args.no_wait_new:
             print("=== NEW THREAD READOUT ===")
             print(read_incremental(new_thread["id"], 1, show_tools=not getattr(args, "no_tools", False), facts_only=getattr(args, "facts_only", False)))
@@ -1355,6 +1435,8 @@ def cmd_new(args: argparse.Namespace) -> None:
         raw_prompt,
         allow_async_questions=getattr(args, "allow_async_questions", False),
     )
+    if compute:
+        prompt += "\n\n" + COMPUTE_DISPATCH_CONTRACT
     launcher = resolve_desktop_thread(
         args.launcher,
         cwd_filter=project_dir if args.launcher == "@latest" else None,
@@ -1487,7 +1569,10 @@ def cmd_new(args: argparse.Namespace) -> None:
             if args.workflow_edge_label:
                 wf_cmd += ["--edge-label", args.workflow_edge_label]
         run_workflow_sync(wf_cmd)
-        auto_link_active_commander(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}")
+        auto_link_active_commander(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}", getattr(args, "commander", None))
+    if args.no_wait_new:
+        print(f"WATCH_CMD: drive_codex.py watch {new_thread['id']} --from-line 1")
+        print_parallel_candidates(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}", new_thread["id"])
     if not args.no_wait_new:
         print("=== NEW THREAD READOUT ===")
         print(read_incremental(new_thread["id"], 1, show_tools=True))
@@ -1923,10 +2008,21 @@ def cmd_watch(args: argparse.Namespace) -> None:
     """Watch active Codex threads and exit immediately on an unanswered question or turn completion."""
     wanted_events = {e.strip() for e in args.events.split(",") if e.strip()}
     ignore_call_ids = set(args.ignore_call_ids or [])
-    threads = resolve_watch_threads(args.project, args.threads)
+    target = getattr(args, "target", None)
+    from_line = getattr(args, "from_line", 0)
+    if target and args.threads:
+        sys.exit("ERROR: Use either target or --threads.")
+    if from_line < 0:
+        sys.exit("ERROR: --from-line must be nonnegative.")
+    threads = resolve_watch_threads(args.project, [target] if target else args.threads)
     if not threads:
         sys.exit("ERROR: No Desktop threads resolved to watch.")
 
+    # Take the baseline before checking questions so completion cannot slip between checks.
+    baselines = {
+        th["id"]: from_line - 1 if from_line else count_lines(th["rollout_path"])
+        for th in threads
+    }
     # Separate truly unanswered questions from replies already sitting in Follow-up Queue mid-turn
     queued_item_ids_by_tid: Dict[str, set] = {}
     queued_mid_turn_calls = set()
@@ -1942,7 +2038,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     def active_pending(th: Dict[str, str]) -> List[Dict]:
         q_items = queued_item_ids_by_tid.get(th["id"], set())
         return [
-            q for q in extract_pending_questions(th["rollout_path"])
+            q for q in extract_pending_questions(th["rollout_path"], after_line=max(0, from_line - 1))
             if q["call_id"] not in ignore_call_ids and q["question_item_id"] not in q_items
         ]
 
@@ -1955,8 +2051,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 print(format_pending_questions(th, qs, queued_item_ids=queued_item_ids_by_tid.get(th["id"])))
                 return
 
-    # 2. Snapshot current line counts and poll for new events
-    baselines = {th["id"]: count_lines(th["rollout_path"]) for th in threads}
+    # 2. Scan existing lines immediately, then poll for new events.
     queued_info = f", queued_mid_turn_calls={sorted(queued_mid_turn_calls)}" if queued_mid_turn_calls else ""
     print(
         f"WATCHING {len(threads)} thread(s) for events={sorted(wanted_events)} "
@@ -1965,9 +2060,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    deadline = time.time() + args.timeout
-    while time.time() < deadline:
-        time.sleep(args.poll)
+    deadline = time.monotonic() + args.timeout
+    while True:
         for th in threads:
             tid = th["id"]
             rollout = th["rollout_path"]
@@ -1998,6 +2092,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             print("=== INCREMENTAL OUTPUT ===")
                             print(read_incremental(tid, base + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
                             return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(args.poll, remaining))
     print(f"EVENT: timeout after {args.timeout}s across {len(threads)} thread(s).")
     sys.exit(2)
 
@@ -2114,6 +2212,7 @@ def cmd_review(args: argparse.Namespace) -> None:
             facts_only=False,
             ignore_questions=False,
             branch=args.branch,
+            commander=getattr(args, "commander", None),
         )
         cmd_send(send_args)
     else:
@@ -2148,6 +2247,7 @@ def cmd_review(args: argparse.Namespace) -> None:
             workflow_edge_label=args.workflow_edge_label or "跨模型复核",
             workflow_outcome=args.workflow_outcome,
             workflow_summary=args.workflow_summary or f"Codex 只读独立复核：{title}",
+            commander=getattr(args, "commander", None),
         )
         cmd_new(new_args)
 
@@ -2176,6 +2276,8 @@ def main() -> None:
     p_send.add_argument("--thinking", "--effort", dest="thinking", choices=THINKING_LEVELS, help="Optional reasoning effort override when resuming an exec thread")
     p_send.add_argument("--cwd", help="Optional CWD filter when resolving @latest or keyword")
     p_send.add_argument("--no-wait", action="store_true", help="Queue asynchronously without waiting for completion")
+    p_send.add_argument("--compute", action="store_true", help="Dispatch compute asynchronously with the compute contract")
+    p_send.add_argument("--commander", help="Owning commander ID or conversation ID")
     p_send.add_argument("--timeout", type=int, default=1800, help="Wall-clock wait timeout in seconds (default: 1800; 0 = unlimited)")
     p_send.add_argument("--idle-timeout", type=int, default=600, help="Kill exec only if completely silent for this many seconds (default: 600; 0 = disabled)")
     p_send.add_argument("--kill-on-timeout", action="store_true", help="Terminate exec process group on wall-clock --timeout instead of leaving it running")
@@ -2203,6 +2305,8 @@ def main() -> None:
     p_new.add_argument("--stdin", action="store_true", help="Read initial prompt from stdin")
     p_new.add_argument("--launcher", default="@latest", help="Launcher Desktop session (UUID, title keyword, or @latest)")
     p_new.add_argument("--no-wait-new", action="store_true", help="Return new threadId without waiting for its first turn")
+    p_new.add_argument("--compute", action="store_true", help="Dispatch compute asynchronously with an in-progress workflow outcome by default")
+    p_new.add_argument("--commander", help="Owning commander ID or conversation ID")
     p_new.add_argument("--allow-async-questions", action="store_true", help="Do not inject the no-popup convention into the initial prompt")
     p_new.add_argument("--timeout", type=int, default=1800, help="Wall-clock wait timeout in seconds (default: 1800; 0 = unlimited)")
     p_new.add_argument("--idle-timeout", type=int, default=600, help="Kill exec only if completely silent for this many seconds (default: 600; 0 = disabled)")
@@ -2272,6 +2376,8 @@ def main() -> None:
     p_reply.set_defaults(func=cmd_reply)
 
     p_watch = sub.add_parser("watch", help="Watch active Desktop sessions and exit immediately on an unanswered question or turn completion")
+    p_watch.add_argument("target", nargs="?", help="Thread UUID, keyword, or @latest")
+    p_watch.add_argument("--from-line", type=int, default=0, help="First 1-based rollout line to scan (0 = current end)")
     p_watch.add_argument("--project", help="Project directory (watches workflow in_progress + recent project threads)")
     p_watch.add_argument("--threads", nargs="+", help="Explicit thread UUIDs, keywords, or @latest to watch")
     p_watch.add_argument("--events", default="question,complete", help="Comma-separated events to wake on: question,complete (default: question,complete)")
@@ -2284,6 +2390,7 @@ def main() -> None:
 
     p_rev = sub.add_parser("review", help="Dispatch a risk-triggered read-only Codex independent review of an Agy session or proposal")
     p_rev.add_argument("--project", required=True, help="Target project directory")
+    p_rev.add_argument("--commander", help="Owning commander ID or conversation ID")
     p_rev.add_argument("--agy-conversation", help="Optional Agy conversation ID (auto-summarized via drive_agy.py summary)")
     p_rev.add_argument("--agy-tail", type=int, default=3, help="Trailing Agy turns to include in summary (default: 3)")
     p_rev.add_argument("-p", "--proposal", help="Proposal/plan text to review")

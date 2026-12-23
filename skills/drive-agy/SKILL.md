@@ -45,8 +45,22 @@ python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
   -p "<self-contained task prompt>"
 ```
 - Returns `NEW_CONVERSATION_ID`, `MODEL`, `TRANSCRIPT_PATH`, `DURATION_SECONDS`, `RESUME_CMD`, and the session's response.
-- Automatically writes `agent: "agy"` and `model` to `<project>/.agy-codex/workflow.json`, appends to `.agy-codex/graph.jsonl`, and links the node to the active main Commander. The VS Code `Workflow Map` renders distinct **`✦ Claude Opus`** / **`✦ Claude Sonnet`** (amber) vs **`✦ Gemini`** (cyan) badges automatically.
+- `new` and `send` default to a 1800-second wall-clock wait (`--timeout 0` is unlimited) and write separate stdout/stderr logs to `.agy-codex/agy_exec_logs/`; on timeout they return exit code 2 with `STILL_RUNNING`, the PID and log paths so the turn continues in the background. Use `--kill-on-timeout` to terminate the detached process group, or follow the printed watch and resume commands to recover the completed turn; an interrupted `new --subcmd` also prints its reserved commander ID and binding command.
+- Automatically writes `agent: "agy"` and `model` to `<project>/.agy-codex/workflow.json`, appends to `.agy-codex/graph.jsonl`, and links existing unowned nodes to the active caller or active main, preserving all active ownership. The VS Code `Workflow Map` renders distinct **`✦ Claude Opus`** / **`✦ Claude Sonnet`** (amber) vs **`✦ Gemini`** (cyan) badges automatically.
 - Note: native `invoke_subagent` only accepts `inherit / pro / flash / flash_lite`, so always use `drive_agy.py new/send --model ...` when you want to dispatch a specific Claude or Gemini model.
+
+For an independent multi-round branch, launch a Sub-Commander or register an existing conversation:
+
+```bash
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
+  --project /path/to/project --title "Branch supervisor" --subcmd \
+  --subcmd-manages node-a node-b -p "Own this branch end to end."
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py register-subcmd \
+  --project /path/to/project --conversation-id <id> --title "Branch supervisor" \
+  --manages node-a node-b
+```
+
+Both register a `sub` commander in `commanders` under the active main when present; `register-subcmd` also accepts `--id`, `--parent` and `--summary`. `new --subcmd` reserves an ID before launch, injects the five-line Sub-Commander contract with that dispatch ID, then binds the returned conversation ID. Workers dispatched in the first turn use that ID via `--commander`; after binding, caller-based attribution also works. If the launch is interrupted before binding, use the printed commander ID with `register-subcmd --id` to recover it.
 
 ### 2. Send a Follow-Up Prompt to an Existing Agy Session
 ```bash

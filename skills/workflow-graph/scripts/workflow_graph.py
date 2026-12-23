@@ -14,6 +14,7 @@ Commands:
 
 import argparse
 import datetime as dt
+import fcntl
 import glob
 import json
 import os
@@ -900,6 +901,10 @@ def cmd_commander(args: argparse.Namespace) -> None:
     commanders: List[Dict[str, Any]] = data.setdefault("commanders", [])
     action = args.commander_cmd
 
+    def node_id(ref: str) -> str:
+        matched = find_node(data, ref)
+        return matched["id"] if matched else ref
+
     if action == "list":
         if not commanders:
             print(f"(no commanders in {workflow_path(args.project)})")
@@ -915,12 +920,21 @@ def cmd_commander(args: argparse.Namespace) -> None:
     if action == "register":
         existing_ids = {c.get("id") for c in commanders}
         cid = args.id
+        if not cid and args.role == "sub" and args.conversation_id:
+            cid = next((c["id"] for c in commanders if c.get("role") == "sub" and c.get("conversation_id") == args.conversation_id), None)
         if not cid:
             n = len(commanders) + 1
             while f"cmd-{n}" in existing_ids:
                 n += 1
             cid = f"cmd-{n}"
+        existing = next((c for c in commanders if c.get("id") == cid), None)
+        if args.role == "sub" and existing and existing.get("role") == "main":
+            sys.exit(f"ERROR: Commander '{cid}' is already a main commander.")
         parent_id = args.parent
+        if args.role == "sub" and not parent_id:
+            parent_id = (existing or {}).get("parent_id") or next(
+                (c["id"] for c in commanders if c.get("role") == "main" and c.get("status") == "active"), None
+            )
         # Auto-retire previous active main commander when registering a new active main commander
         if args.role == "main" and args.status == "active":
             for prev in commanders:
@@ -928,13 +942,16 @@ def cmd_commander(args: argparse.Namespace) -> None:
                     prev["status"] = "retired"
                     if not parent_id:
                         parent_id = prev["id"]
-        manages = list(dict.fromkeys(args.manages or []))
+        manages = args.manages
+        if manages is None and args.role == "sub" and existing:
+            manages = existing.get("manages")
+        manages = list(dict.fromkeys(node_id(ref) for ref in (manages or [])))
         # Enforce unique active ownership: transfer claimed nodes from other active commanders
         if args.status == "active" and manages:
             claimed = set(manages)
             for other in commanders:
                 if other.get("id") != cid and other.get("status") == "active" and other.get("manages"):
-                    other["manages"] = [m for m in other["manages"] if m not in claimed]
+                    other["manages"] = [m for m in other["manages"] if node_id(m) not in claimed]
         entry: Dict[str, Any] = {
             "id": cid,
             "title": args.title.strip(),
@@ -948,7 +965,6 @@ def cmd_commander(args: argparse.Namespace) -> None:
             entry["parent_id"] = parent_id
         if args.summary:
             entry["summary"] = args.summary.strip()
-        existing = next((c for c in commanders if c.get("id") == cid), None)
         if existing is not None:
             existing.update(entry)
         else:
@@ -960,13 +976,25 @@ def cmd_commander(args: argparse.Namespace) -> None:
         print(f"REGISTERED COMMANDER '{cid}' ({args.role}/{args.status}) in {saved}")
         return
 
-    if args.id == "@active-main":
+    keep_existing_active = getattr(args, "keep_existing_active", False)
+    main_fallback = args.id == "@active-main"
+    target = None
+    if action == "link" and args.id == "@caller":
+        caller = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        target = next((c for c in commanders if caller and c.get("conversation_id") == caller and c.get("status") == "active"), None)
+        if target is None:
+            main_fallback = True
+            keep_existing_active = True
+    if main_fallback:
         target = next((c for c in commanders if c.get("role") == "main" and c.get("status") == "active"), None)
         if target is None:
             print("(no active main commander to link)")
             return
-    else:
-        target = next((c for c in commanders if c.get("id") == args.id or c.get("conversation_id") == args.id), None)
+    elif target is None:
+        target = next((c for c in commanders if c.get("id") == args.id), None)
+        if target is None:
+            matching = [c for c in commanders if c.get("conversation_id") == args.id]
+            target = next((c for c in matching if c.get("status") == "active"), matching[0] if matching else None)
         if target is None:
             sys.exit(f"ERROR: Commander not found: {args.id}")
 
@@ -977,22 +1005,30 @@ def cmd_commander(args: argparse.Namespace) -> None:
         return
 
     if action == "link":
+        existing_nodes_only = getattr(args, "existing_nodes_only", False)
         resolved_nodes: List[str] = []
         for raw_ref in (args.manages or []):
             matched = find_node(data, raw_ref)
             if matched:
                 resolved_nodes.append(matched["id"])
-            elif args.id != "@active-main":
+            elif not main_fallback and not existing_nodes_only:
                 resolved_nodes.append(raw_ref)
+        if keep_existing_active:
+            owned = {node_id(ref) for c in commanders if c.get("status") == "active" for ref in (c.get("manages") or [])}
+            resolved_nodes = [nid for nid in resolved_nodes if nid not in owned]
         if not resolved_nodes:
             return
-        new_nodes = list(dict.fromkeys((target.get("manages") or []) + resolved_nodes))
+        new_nodes = list(dict.fromkeys([node_id(ref) for ref in (target.get("manages") or [])] + resolved_nodes))
+        changed = new_nodes != (target.get("manages") or [])
         if target.get("status") == "active":
             claimed = set(resolved_nodes)
             for other in commanders:
                 if other.get("id") != target["id"] and other.get("status") == "active" and other.get("manages"):
-                    other["manages"] = [m for m in other["manages"] if m not in claimed]
-        if new_nodes == (target.get("manages") or []):
+                    kept = [m for m in other["manages"] if node_id(m) not in claimed]
+                    if kept != other["manages"]:
+                        changed = True
+                        other["manages"] = kept
+        if not changed:
             return
         target["manages"] = new_nodes
         ok, errs = validate_data(data)
@@ -1257,8 +1293,10 @@ def main() -> None:
 
     pc_link = cmd_sub.add_parser("link", help="Link workflow node(s) to a commander (transfers active ownership)")
     pc_link.add_argument("--project", required=True)
-    pc_link.add_argument("--id", required=True, help="Commander ID or conversation ID")
+    pc_link.add_argument("--id", required=True, help="Commander ID, conversation ID, @active-main, or @caller")
     pc_link.add_argument("--manages", nargs="+", required=True)
+    pc_link.add_argument("--keep-existing-active", action="store_true", help="Skip nodes already owned by an active commander")
+    pc_link.add_argument("--existing-nodes-only", action="store_true", help="Skip references to nodes not present in the workflow")
     pc_link.set_defaults(func=cmd_commander)
 
     pc_ret = cmd_sub.add_parser("retire", help="Mark a commander retired")
@@ -1267,7 +1305,21 @@ def main() -> None:
     pc_ret.set_defaults(func=cmd_commander)
 
     args = parser.parse_args()
-    args.func(args)
+    # Serialize CLI read-modify-write transactions during parallel dispatch.
+    read_only = (
+        args.cmd in ("show", "validate")
+        or (args.cmd == "infer" and not args.write)
+        or (args.cmd == "commander" and args.commander_cmd == "list")
+        or (args.cmd == "todo" and args.todo_cmd == "list")
+    )
+    if read_only:
+        args.func(args)
+    else:
+        lock_path = workflow_path(args.project).with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            args.func(args)
 
 
 if __name__ == "__main__":

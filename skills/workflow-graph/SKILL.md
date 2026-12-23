@@ -166,6 +166,14 @@ python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py spawn-p
 - In the VS Code `Workflow Map`, the source node displays an outward arrow beside its dot plus clickable `↗ <label>` badge(s); clicking automatically opens the child project (if not already open) and jumps to its root node, while the child project header displays a clickable `← 来自 <parent> · <node_id>` back-link.
 
 ### 9. Manage Commander (Agy) Sessions (`commanders` in `workflow.json`)
+Use three layers of responsibility:
+
+- **Main-Cmd**: strategic and technical reasoning partner to the user, DAG owner and parallel dispatcher. Delegate heavy tests and SSH operations.
+- **Sub-Cmd**: independently own a branch across multiple iterations and workers, including tests, retries and watchdog monitoring. Escalate direction changes, No-Go decisions and major budget changes.
+- **Worker**: execute a concrete coding, testing or compute task and return verified results and artifact paths.
+
+Track three acceptance metrics: Main-Cmd's fraction of time spent on direct operations, elapsed time from failure/stall to detection, and avoidable serial idle time while independent branches are ready. Keep all three low through delegation, watchdogs and parallel dispatch.
+
 Track orchestrating Agy sessions as a separate commander mini-tree above the Workflow Map (`✦` active main commander, `✧` active sub-commander, muted `✦` retired). Registering a new `main` commander automatically retires the previous active `main` commander and links it as `parent_id`; active ownership of each workflow node is strictly unique across active commanders:
 - **When to Register vs. Not Hijack `main`**:
   - When you load `workflow-graph` to actively orchestrate a project's `workflow.json`, check whether your current `Conversation ID` is already listed in `commanders` (`workflow_graph.py commander list --project ...`).
@@ -184,6 +192,7 @@ python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py command
 python3 ~/.gemini/config/skills/workflow-graph/scripts/workflow_graph.py commander link \
   --project "/path/to/project" --id "cmd-1" --manages "node-a" "node-b"
 ```
+- Use `commander link --id @caller --manages ...` to resolve the active commander from `ANTIGRAVITY_CONVERSATION_ID`. An unknown caller falls back to assigning unowned nodes to the active main. Add `--keep-existing-active` to preserve existing active ownership and `--existing-nodes-only` to skip references absent from the workflow. Explicit links without the ownership flag transfer ownership.
 
 ## Integration with `drive-codex`
 
