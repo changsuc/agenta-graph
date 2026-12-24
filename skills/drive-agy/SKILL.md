@@ -12,15 +12,15 @@ description: >-
 
 # Drive Agy / Gemini Sessions (`drive-agy`)
 
-Let the Agy Commander dispatch work to **other Agy (Gemini) sessions** — not only Codex — and surface every Agy worker natively in the VS Code `Workflow Map` (rendered with a cyan `✦ Agy` badge, star lane dot, real active duration, phase timeline, and `agy --resume` / `Send prompt` support).
+Dispatch Agy workers and Sub-Commanders, with native Workflow Map sessions, model badges, phase timelines, and resume actions.
 
 ## Choosing the Right Execution Mode
 
-| Mode | Mechanism | Best For |
-| :--- | :--- | :--- |
-| **1. Standalone Agy Session (`drive_agy.py new/send`)** | `agy -p ... --output-format json` & `agy --resume <id>` | Independent persistent Gemini sessions that survive parent closure, can be resumed anytime in terminal (`agy --resume <id>`) or sent follow-up prompts directly from VS Code. |
-| **2. Native Agy Subagent (`invoke_subagent`)** | Built-in `invoke_subagent(TypeName="self"\|"research", Workspace="inherit"\|"share"\|"branch")` + `drive_agy.py register-subagent` | Fast parallel fan-out with built-in git worktree/branch isolation (`share`/`branch`) and automatic reactive wakeup when finished. |
-| **3. Codex Session (`drive-codex`)** | `codex queue --resume` | Codex Desktop visibility, Codex-specific coding/patch execution, or independent cross-model auditing against Gemini. |
+For **two or more independent branches requiring multiple rounds of iteration, retries, or job monitoring**, default to native `invoke_subagent(TypeName="self")` plus `drive_agy.py register-subcmd`. Use bidirectional `send_message` for low-friction, real-time questions and corrections. After a server restart, `send_message` revives the same subagent in place; retain its conversation ID and ownership.
+
+- Native `invoke_subagent` also supports one-shot research/worker fan-out; register workers with `register-subagent`.
+- Use standalone `drive_agy.py new --subcmd` only when the branch needs a heterogeneous model (e.g. Claude) or independent terminal resumption via `agy --resume`. Native models are inherit/pro/flash/flash_lite.
+- Use `drive-codex` for Codex implementation or independent cross-model auditing.
 
 ## Core Commands (`drive_agy.py`)
 
@@ -34,7 +34,7 @@ python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py models
 # Start a Claude Opus / Sonnet or Gemini session and auto-register on Workflow Map
 python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
   --project "/path/to/project" \
-  --title "s3-2 Claude 重构与架构核查" \
+  --title "s3-2-Claude architecture review" \
   --model claude-opus-5-5-medium \
   --workflow-node "s3-2" \
   --workflow-from "m-iter14" \
@@ -47,20 +47,25 @@ python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
 - Returns `NEW_CONVERSATION_ID`, `MODEL`, `TRANSCRIPT_PATH`, `DURATION_SECONDS`, `RESUME_CMD`, and the session's response.
 - `new` and `send` default to a 1800-second wall-clock wait (`--timeout 0` is unlimited) and write separate stdout/stderr logs to `.agy-codex/agy_exec_logs/`; on timeout they return exit code 2 with `STILL_RUNNING`, the PID and log paths so the turn continues in the background. Use `--kill-on-timeout` to terminate the detached process group, or follow the printed watch and resume commands to recover the completed turn; an interrupted `new --subcmd` also prints its reserved commander ID and binding command.
 - Automatically writes `agent: "agy"` and `model` to `<project>/.agy-codex/workflow.json`, appends to `.agy-codex/graph.jsonl`, and links existing unowned nodes to the active caller or active main, preserving all active ownership. The VS Code `Workflow Map` renders distinct **`✦ Claude Opus`** / **`✦ Claude Sonnet`** (amber) vs **`✦ Gemini`** (cyan) badges automatically.
-- Note: native `invoke_subagent` only accepts `inherit / pro / flash / flash_lite`, so always use `drive_agy.py new/send --model ...` when you want to dispatch a specific Claude or Gemini model.
 
-For an independent multi-round branch, launch a Sub-Commander or register an existing conversation:
+For multi-round branches, first invoke native self subagents with explicit branch ownership and acceptance criteria. Register each returned conversation ID as a Sub-Commander:
 
 ```bash
-python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
-  --project /path/to/project --title "Branch supervisor" --subcmd \
-  --subcmd-manages node-a node-b -p "Own this branch end to end."
 python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py register-subcmd \
   --project /path/to/project --conversation-id <id> --title "Branch supervisor" \
   --manages node-a node-b
 ```
 
-Both register a `sub` commander in `commanders` under the active main when present; `register-subcmd` also accepts `--id`, `--parent` and `--summary`. `new --subcmd` reserves an ID before launch, injects the five-line Sub-Commander contract with that dispatch ID, then binds the returned conversation ID. Workers dispatched in the first turn use that ID via `--commander`; after binding, caller-based attribution also works. If the launch is interrupted before binding, use the printed commander ID with `register-subcmd --id` to recover it.
+Sub-Commanders own iteration, watchdogs and retries; escalate major direction and budget decisions to Main-Cmd.
+
+If an independent terminal or heterogeneous model is required, use:
+```bash
+python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py new \
+  --project /path/to/project --title "Branch supervisor" --subcmd \
+  --subcmd-manages node-a node-b -p "Own this branch end to end."
+```
+
+Both register a `sub` commander beneath active main; `register-subcmd` accepts `--id`, `--parent`, and `--summary`. Standalone `new --subcmd` reserves the commander ID before launch and injects the first-turn contract. Workers use that ID via `--commander` until binding enables caller-based attribution. Recover an interrupted binding via `register-subcmd --id <reserved_id>`.
 
 ### 2. Send a Follow-Up Prompt to an Existing Agy Session
 ```bash
@@ -75,7 +80,7 @@ After calling `invoke_subagent(TypeName="self", Role=..., Prompt=..., Workspace=
 python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py register-subagent \
   --project "/path/to/project" \
   --conversation-id "<subagent_conversation_id>" \
-  --title "s3-3 并行代码审计子会话" \
+  --title "s3-3-Parallel code audit" \
   --workflow-node "s3-3" \
   --workflow-from "m-iter14" \
   --workflow-stage "S3" \

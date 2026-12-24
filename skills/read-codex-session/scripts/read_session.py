@@ -596,7 +596,9 @@ def build_assistant_timeline_entries(
     return lines, total_asst, omitted_count
 
 
-def smart_head_tail_truncate(text: str, cap: int, msg_index: int, chunk: int = 0) -> tuple[str, bool, int]:
+def smart_head_tail_truncate(
+    text: str, cap: int, msg_index: int, chunk: int = 0, tail_ratio: float = 0.65
+) -> tuple[str, bool, int]:
     """If chunk > 0, return that specific 1-based slice of size `cap`. Otherwise head+tail."""
     total_len = len(text)
     if cap <= 0 or total_len <= cap:
@@ -611,14 +613,15 @@ def smart_head_tail_truncate(text: str, cap: int, msg_index: int, chunk: int = 0
         header = f"[Showing chunk {chunk}/{total_chunks} (chars {start}..{end} of {total_len}) for message #{msg_index}]\n"
         return header + text[start:end], False, 0
 
-    half = cap // 2
-    omitted = total_len - (half * 2)
+    tail = int(cap * tail_ratio)
+    head = cap - tail
+    omitted = total_len - cap
     total_chunks = (total_len + cap - 1) // cap
     notice = (
         f"\n\n... [⚠️ TRUNCATED {omitted} chars in the middle of #{msg_index} (total {total_len} chars). "
         f"To inspect middle segments, run: read <target> --msg {msg_index} -m {cap} --chunk 2 (1..{total_chunks})] ...\n\n"
     )
-    return text[:half].rstrip() + notice + text[-half:].lstrip(), True, omitted
+    return text[:head].rstrip() + notice + (text[-tail:].lstrip() if tail else ""), True, omitted
 
 
 def print_long_session_diagnostics(notices: list[str]) -> None:
@@ -719,7 +722,7 @@ def _extract_artifact_paths(data: RolloutData, messages: list[MessageEvent | Non
             _scan(item.text)
 
     ordered = sorted(seen.keys(), key=lambda p: (seen[p], p))
-    return ordered[:25]
+    return ordered
 
 
 def build_facts_digest(data: RolloutData, messages: list[MessageEvent | None]) -> str:
@@ -740,16 +743,21 @@ def build_facts_digest(data: RolloutData, messages: list[MessageEvent | None]) -
         lines.append("  - Failed commands:")
         for t in failed_cmds[-8:]:
             lines.append("    " + format_tool_line(t))
-    if cmds:
-        lines.append(f"  - Recent commands (last {min(len(cmds), 10)}):")
-        for t in cmds[-10:]:
+        if len(failed_cmds) > 8:
+            lines.append(f"    +{len(failed_cmds) - 8} more failed commands")
+    recent_cmds = [t for t in cmds[-6:] if t.exit_code in (None, 0)]
+    if recent_cmds:
+        lines.append("  - Recent commands:")
+        for t in recent_cmds:
             lines.append("    " + format_tool_line(t))
 
     artifacts = _extract_artifact_paths(data, messages)
     if artifacts:
         lines.append(f"- Referenced data/artifact paths ({len(artifacts)} — inspect raw files before trusting prose):")
-        for ap in artifacts:
+        for ap in artifacts[:12]:
             lines.append(f"  - `{ap}`")
+        if len(artifacts) > 12:
+            lines.append(f"  - +{len(artifacts) - 12} more")
 
     lines.append("=== END TURN FACTS DIGEST ===")
     return "\n".join(lines)
@@ -780,7 +788,7 @@ def cmd_read(args: argparse.Namespace) -> int:
 
     notices: list[str] = []
     effective_tail = args.tail
-    if args.from_line == 1 and args.head <= 0 and args.tail <= 0 and not args.msg and not args.all and len(data.messages) > 12:
+    if not (args.compact or args.facts_only) and args.from_line == 1 and args.head <= 0 and args.tail <= 0 and not args.msg and not args.all and len(data.messages) > 12:
         effective_tail = 12
         notices.append(
             f"Session has {len(data.messages)} messages ({data.total_lines} lines). "
@@ -799,16 +807,21 @@ def cmd_read(args: argparse.Namespace) -> int:
         print_cursor_footer(data)
         return 0
 
-    per_msg_cap = args.max_chars if args.max_chars > 0 else (0 if args.chunk > 0 else DEFAULT_SINGLE_MSG_CAP)
+    per_msg_cap = args.max_chars
+    prose_messages = selected
+    if args.compact:
+        # Keep facts from the whole selected range, with only the latest assistant reply.
+        assistant = [m for m in selected if m is not None and m.role == "assistant"]
+        prose_messages = assistant[-1:] or selected[-1:]
 
     rendered_blocks: list[str] = []
     total_chars = 0
-    for item in selected:
+    for item in prose_messages:
         if item is None:
             rendered_blocks.append("... [intermediate messages omitted; use --msg M-N or summary to inspect] ...\n")
             continue
         lines_out: list[str] = []
-        if args.show_tools and item.preceding_tools:
+        if args.show_tools and item.preceding_tools and not (args.compact and args.facts_first):
             lines_out.append(f"  [Tools before #{item.msg_index:02d}]:")
             for t in item.preceding_tools[-8:]:
                 lines_out.append("  " + format_tool_line(t))
@@ -821,10 +834,10 @@ def cmd_read(args: argparse.Namespace) -> int:
             text, was_trunc, omitted_chars = smart_head_tail_truncate(
                 item.text, cap=per_msg_cap, msg_index=item.msg_index, chunk=args.chunk
             )
-        if was_trunc:
+        if was_trunc and not args.compact:
             notices.append(
                 f"Message #{item.msg_index:02d} ({item.role.upper()}, L{item.line_no}) was very long ({len(item.text)} chars); "
-                f"kept first/last {per_msg_cap // 2} chars and omitted {omitted_chars} middle chars. "
+                f"kept the first 35% and last 65% of the character allowance, omitting {omitted_chars} middle chars. "
                 f"Use `read \"{args.target}\" --msg {item.msg_index} -m {per_msg_cap} --chunk 2` to inspect the middle."
             )
         if args.facts_first and item.role == "assistant":
@@ -914,7 +927,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         )
 
     recent_msgs = data.messages[-tail_n:] if data.messages else []
-    per_msg_cap = args.max_chars if args.max_chars > 0 else DEFAULT_SINGLE_MSG_CAP
+    per_msg_cap = args.max_chars
     rendered_recent: list[str] = []
     for m in recent_msgs:
         block_lines: list[str] = []
@@ -926,7 +939,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         if was_trunc:
             notices.append(
                 f"Tail message #{m.msg_index:02d} ({m.role.upper()}, L{m.line_no}) exceeded {per_msg_cap} chars (total {len(m.text)} chars); "
-                f"kept first/last {per_msg_cap // 2} chars and omitted {omitted_chars} middle chars. "
+                f"kept the first 35% and last 65% of the character allowance, omitting {omitted_chars} middle chars. "
                 f"Run `read \"{args.target}\" --msg {m.msg_index} -m {per_msg_cap} --chunk 2` to view the middle."
             )
         if getattr(args, "quarantine_prose", False) and m.role == "assistant":
@@ -1065,6 +1078,7 @@ def main() -> int:
         default=0,
         help="Optional compact preview cap for USER messages (e.g. 240 to avoid re-echoing outgoing prompts).",
     )
+    p_read.add_argument("--compact", action="store_true", help="Keep facts from the selected range and show only the latest assistant reply.")
     p_read.add_argument("--chunk", type=int, default=0, help="1-based chunk index to read middle segments of an oversized message.")
     p_read.add_argument("--show-tools", action="store_true", help="Show tool calls executed before each message.")
     p_read.add_argument(

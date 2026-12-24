@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Watch a Slurm allocation or PID without modifying the monitored job."""
+"""Watch Slurm allocations and PIDs without modifying monitored jobs."""
 
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import os
 import shlex
 import signal
@@ -65,26 +66,32 @@ def probe(args, command, allow_failure=False):
     return result
 
 
-def slurm_state(args):
-    job = shlex.quote(args.slurm)
+def slurm_state(args, job_id, heartbeat):
+    job = shlex.quote(job_id)
     result = probe(args, f'squeue -h -j {job} -o "%i|%T|%R"', allow_failure=True)
     if result.returncode and "Invalid job id specified" not in result.stderr:
         raise ProbeError(f"squeue exited {result.returncode}: {result.stderr.strip()}")
     queue = result.stdout.strip()
+    queue_state = None
+    queue_counts = Counter()
     if queue:
-        print("SLURM_QUEUE: " + "; ".join(queue.splitlines()), flush=True)
-        running = False
+        heartbeat("SLURM_QUEUE: " + "; ".join(queue.splitlines()))
+        has_child_allocations = False
         for line in queue.splitlines():
             fields = line.split("|", 2)
             if len(fields) != 3:
                 raise ProbeError(f"Unexpected squeue row: {line!r}")
             state = fields[1].strip()
             state = state.split()[0].rstrip("+") if state else "UNKNOWN"
+            queue_counts[state] += 1
             if state in FAILURE_STATES:
-                print(f"SLURM_FAILURE: job={fields[0]} state={state} reason={fields[2]}", flush=True)
-                return "failed"
-            running = running or state in RUNNING_STATES
-        return "running" if running else "queued"
+                return "failed", queue_counts, f"SLURM_FAILURE: job={fields[0]} state={state} reason={fields[2]}"
+            has_child_allocations = has_child_allocations or fields[0].strip() != job_id
+        queue_state = "running" if any(state in RUNNING_STATES for state in queue_counts) else "queued"
+        if not has_child_allocations:
+            return queue_state, queue_counts, ""
+        # Some array tasks may have left the queue while siblings are still active.
+        # Inspect accounting for failed allocations without ending a live array early.
 
     accounting = probe(args, f"sacct -n -P -j {job} --format=JobIDRaw,State,ExitCode").stdout
     rows = []
@@ -94,25 +101,36 @@ def slurm_state(args):
         fields = line.split("|")
         if len(fields) < 3:
             raise ProbeError(f"Unexpected sacct row: {line!r}")
-        job_id, state, exit_code = (field.strip() for field in fields[:3])
+        allocation, state, exit_code = (field.strip() for field in fields[:3])
         # Job steps (.batch, .extern, .0) are not separate allocations.
-        if not job_id or "." in job_id:
+        if not allocation or "." in allocation:
             continue
         state = state.split()[0].rstrip("+") if state else "UNKNOWN"
-        rows.append((job_id, state, exit_code))
+        rows.append((allocation, state, exit_code))
     if not rows:
-        print("SLURM_ACCOUNTING: awaiting allocation records", flush=True)
-        return "accounting"
+        heartbeat(f"SLURM_ACCOUNTING: job={job_id} awaiting allocation records")
+        if queue_state:
+            return queue_state, queue_counts, ""
+        return "accounting", Counter({"ACCOUNTING": 1}), ""
 
     counts = Counter(state for _, state, _ in rows)
-    print("SLURM_STATES: " + ", ".join(f"{state}={count}" for state, count in sorted(counts.items())), flush=True)
-    for job_id, state, exit_code in rows:
+    heartbeat(f"SLURM_STATES: job={job_id} {format_counts(counts)}")
+    for allocation, state, exit_code in rows:
         if state in FAILURE_STATES or (exit_code and exit_code != "0:0"):
-            print(f"SLURM_FAILURE: job={job_id} state={state} exit={exit_code}", flush=True)
-            return "failed"
+            return "failed", counts, f"SLURM_FAILURE: job={allocation} state={state} exit={exit_code}"
+    if queue_state:
+        return queue_state, queue_counts, ""
     if all(state == "COMPLETED" and exit_code == "0:0" for _, state, exit_code in rows):
-        return "completed"
-    return "accounting"
+        return "completed", counts, ""
+    return "accounting", counts, ""
+
+
+def format_counts(counts):
+    return ", ".join(f"{state}={count}" for state, count in sorted(counts.items()))
+
+
+def one_line(value):
+    return " ".join(value.splitlines())
 
 
 def progress_value(args):
@@ -125,53 +143,99 @@ def progress_value(args):
     return tuple(values) if values else None
 
 
-def finish(status, message):
-    print(f"DETAIL: {message}")
-    print(f"STATUS: {status}", flush=True)
-    return {"completed": 0, "failed": 1, "timeout": 2, "stalled": 3, "ssh_error": 4}[status]
-
-
-def watch(args):
-    args.deadline = time.monotonic() + args.timeout if args.timeout else None
+def watch(args, log=None):
+    started = time.monotonic()
+    args.deadline = started + args.timeout if args.timeout else None
+    slurm = {job: ("unknown", Counter({"UNKNOWN": 1})) for job in args.slurm}
+    pids = {pid: "unknown" for pid in args.pid}
     last_progress = None
-    unchanged = 0
+    previous_progress = None
+    unchanged = {}
     ssh_failures = 0
+
+    def heartbeat(message):
+        if args.verbose:
+            print(message, flush=True)
+        if log is not None:
+            timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            print(f"{timestamp} {one_line(message)}", file=log, flush=True)
+
+    def finish(status, message):
+        print(f"ELAPSED: {time.monotonic() - started:.1f}s")
+        if slurm:
+            counts = Counter()
+            for _, states in slurm.values():
+                counts.update(states)
+            targets = ", ".join(f"{job}={state}" for job, (state, _) in slurm.items())
+            print(f"SLURM_STATES: {format_counts(counts)} | targets: {targets}")
+        if pids:
+            targets = ", ".join(f"{pid}={state}" for pid, state in pids.items())
+            print(f"PID_STATES: {format_counts(Counter(pids.values()))} | targets: {targets}")
+        progress = " | ".join(last_progress) if last_progress is not None else "(unavailable)"
+        print(f"LAST_PROGRESS: {one_line(progress)}")
+        print(f"DETAIL: {one_line(message)}")
+        print(f"STATUS: {status}", flush=True)
+        return {"completed": 0, "failed": 1, "timeout": 2, "stalled": 3, "ssh_error": 4}[status]
+
     while True:
         try:
-            slurm = slurm_state(args) if args.slurm else "completed"
-            if slurm == "failed":
-                return finish("failed", "Slurm reported a failed allocation. Inspect the job logs.")
-            pid_alive = False
-            if args.pid:
-                result = probe(args, f"LC_ALL=C kill -0 {args.pid}", allow_failure=True)
-                pid_alive = result.returncode == 0 or "Operation not permitted" in result.stderr
-                print(f"PID: {args.pid} {'alive' if pid_alive else 'exited'}", flush=True)
-            if slurm == "completed" and not pid_alive:
-                return finish("completed", "Monitored allocation(s) completed or PID exited.")
+            for job, (state, _) in slurm.items():
+                if state == "completed":
+                    continue
+                probing = f"Slurm job {job}"
+                state, counts, failure = slurm_state(args, job, heartbeat)
+                slurm[job] = state, counts
+                if failure:
+                    return finish("failed", f"{failure}. Inspect the job logs.")
+            for pid, state in pids.items():
+                if state == "exited":
+                    continue
+                probing = f"PID {pid}"
+                result = probe(args, f"LC_ALL=C kill -0 {pid}", allow_failure=True)
+                alive = result.returncode == 0 or "Operation not permitted" in result.stderr
+                pids[pid] = "alive" if alive else "exited"
+                heartbeat(f"PID: {pid} {pids[pid]}")
 
-            if slurm != "queued" and (slurm == "running" or pid_alive):
+            active_jobs = [job for job, (state, _) in slurm.items() if state == "running"]
+            active_pids = [pid for pid, state in pids.items() if state == "alive"]
+            incomplete = [state for state, _ in slurm.values() if state != "completed"]
+            if not incomplete and not active_pids:
+                return finish("completed", "All monitored allocations completed or PIDs exited.")
+
+            # Queued-only allocations (with no live PIDs) do not advance progress or count as stalled.
+            if active_jobs or active_pids:
+                active = [f"Slurm job {job}" for job in active_jobs] + [f"PID {pid}" for pid in active_pids]
+                probing = "progress for " + ", ".join(active)
                 progress = progress_value(args)
                 if progress is not None:
-                    unchanged = unchanged + 1 if progress == last_progress else 0
-                    last_progress = progress
-                    print(f"PROGRESS: {' | '.join(progress)} | unchanged={unchanged}/{args.stall_checks}", flush=True)
-                    if args.stall_checks and unchanged >= args.stall_checks:
-                        return finish("stalled", "Check CPU/GPU contention, infinite loops or blocked I/O. Job left untouched.")
+                    # The configured progress signal is shared. Newly active targets
+                    # get their own baseline instead of inheriting another job's stall count.
+                    unchanged = {
+                        target: unchanged.get(target, -1) + 1 if progress == previous_progress else 0
+                        for target in active
+                    }
+                    last_progress = previous_progress = progress
+                    longest = max(unchanged.values())
+                    heartbeat(f"PROGRESS: {' | '.join(progress)} | unchanged={longest}/{args.stall_checks}")
+                    if args.stall_checks and longest >= args.stall_checks:
+                        stalled = ", ".join(target for target, count in unchanged.items() if count >= args.stall_checks)
+                        return finish("stalled", f"Unchanged progress for {stalled} ({longest}/{args.stall_checks}). "
+                                      "Check CPU/GPU contention, infinite loops or blocked I/O. Job left untouched.")
             else:
-                last_progress = None
-                unchanged = 0
+                previous_progress = None
+                unchanged.clear()
             ssh_failures = 0
         except WatchTimeout:
-            return finish("timeout", "Watch deadline reached during a probe; job state may be unknown; job left untouched.")
+            return finish("timeout", f"Watch deadline reached during a probe ({probing}); job state may be unknown; job left untouched.")
         except ProbeError as exc:
             if not exc.ssh_error:
-                return finish("failed", f"Monitoring probe failed: {exc}")
+                return finish("failed", f"Monitoring probe failed ({probing}): {exc}")
             ssh_failures += 1
-            last_progress = None
-            unchanged = 0
-            print(f"SSH_FAILURE: {ssh_failures}/{args.ssh_fail_limit} | {exc}", flush=True)
+            previous_progress = None
+            unchanged.clear()
+            heartbeat(f"SSH_FAILURE: {ssh_failures}/{args.ssh_fail_limit} | {probing} | {exc}")
             if ssh_failures >= args.ssh_fail_limit:
-                return finish("ssh_error", "SSH communication failed; job state is unknown. Check connectivity.")
+                return finish("ssh_error", f"SSH communication failed ({probing}): {exc}; job state is unknown. Check connectivity.")
 
         remaining = args.deadline - time.monotonic() if args.deadline is not None else args.poll
         if remaining <= 0:
@@ -182,8 +246,8 @@ def watch(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", help="SSH host (default: local)")
-    parser.add_argument("--slurm", help="Slurm job or array ID")
-    parser.add_argument("--pid", type=int, help="PID to monitor")
+    parser.add_argument("--slurm", action="append", default=[], help="Slurm job or array IDs (repeat or comma-separate)")
+    parser.add_argument("--pid", action="append", default=[], help="PIDs to monitor (repeat or comma-separate)")
     parser.add_argument("--progress-cmd", help="Shell command that prints a stable progress value")
     parser.add_argument("--progress-file", help="Progress file measured in bytes (missing file counts as zero)")
     parser.add_argument("--poll", type=float, default=30)
@@ -191,15 +255,27 @@ def main():
     parser.add_argument("--stall-checks", type=int, default=3, help="Unchanged progress intervals (0 = disabled)")
     parser.add_argument("--ssh-fail-limit", type=int, default=3)
     parser.add_argument("--ssh-timeout", type=float, default=20, help="Hard timeout per probe in seconds")
+    parser.add_argument("--verbose", action="store_true", help="Print polling heartbeats to stdout")
+    parser.add_argument("--log-file", help="Append timestamped polling heartbeats to this file")
     args = parser.parse_args()
-    if not args.slurm and args.pid is None:
-        parser.error("specify --slurm or --pid")
-    if args.pid is not None and args.pid <= 0:
+    args.slurm = list(dict.fromkeys(job.strip() for group in args.slurm for job in group.split(",")))
+    if "" in args.slurm:
+        parser.error("--slurm requires nonempty job IDs")
+    try:
+        args.pid = list(dict.fromkeys(int(pid) for group in args.pid for pid in group.split(",")))
+    except ValueError:
+        parser.error("--pid requires positive integers")
+    if any(pid <= 0 for pid in args.pid):
         parser.error("--pid must be positive")
+    if not args.slurm and not args.pid:
+        parser.error("specify --slurm or --pid")
     if args.poll <= 0 or args.ssh_timeout <= 0 or args.ssh_fail_limit <= 0:
         parser.error("--poll, --ssh-timeout and --ssh-fail-limit must be positive")
     if args.timeout < 0 or args.stall_checks < 0:
         parser.error("--timeout and --stall-checks must be nonnegative")
+    if args.log_file:
+        with open(args.log_file, "a", encoding="utf-8") as log:
+            return watch(args, log)
     return watch(args)
 
 

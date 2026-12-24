@@ -52,7 +52,7 @@ COMPUTE_DISPATCH_CONTRACT = (
     "[Compute Dispatch Contract]\n"
     "Before launch, estimate total runtime, check live GPU/CPU capacity and partition limits, and split independent cases for parallel execution.\n"
     "Give heavy compute and remote commands hard timeouts and observable progress; monitor with watch_job.py.\n"
-    "For work over 5 minutes, launch detached with checkpoints and immediately end this turn with JobID/PID, log and checkpoint paths, and a status command."
+    "For work over 5 minutes, launch detached with checkpoints and immediately end this turn with JobID/PID, log and checkpoint paths, and a status command; put the JobID/PID, log and checkpoint paths in the final 5 lines of the reply."
 )
 CODEX_CONFIG_PATH = os.path.expanduser("~/.codex/config.toml")
 
@@ -728,6 +728,7 @@ def read_incremental(
     facts_first: bool = True,
     facts_only: bool = False,
     user_max_chars: int = 240,
+    full_prose: bool = False,
 ) -> str:
     if not os.path.isfile(READ_SESSION_SCRIPT):
         return f"(read_session.py not found at {READ_SESSION_SCRIPT})"
@@ -738,10 +739,28 @@ def read_incremental(
         cmd.append("--show-tools")
     if facts_only:
         cmd.append("--facts-only")
-    elif facts_first:
-        cmd.append("--facts-first")
+    else:
+        if facts_first:
+            cmd.append("--facts-first")
+        if full_prose:
+            cmd.extend(["-m", "0", "--all"])
+        else:
+            cmd.extend(["-m", "2200", "--compact"])
     p = subprocess.run(cmd, capture_output=True, text=True)
-    return p.stdout if p.returncode == 0 else (p.stdout + "\n" + p.stderr)
+    if p.returncode != 0:
+        return p.stdout + "\n" + p.stderr
+    if not full_prose and not facts_only:
+        return p.stdout + f"Full readout: read_session.py read {thread_id} --from-line {from_line} -m 0 --all\n"
+    return p.stdout
+
+
+def watch_command(thread_id: str, from_line: int, args: argparse.Namespace) -> str:
+    cmd = f"drive_codex.py watch {thread_id} --from-line {from_line}"
+    if getattr(args, "facts_only", False):
+        cmd += " --facts-only"
+    elif getattr(args, "full_prose", False):
+        cmd += " --full-prose"
+    return cmd
 
 
 def load_text_arg(inline: Optional[str], file_path: Optional[str], use_stdin: bool, label: str) -> str:
@@ -1136,7 +1155,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             print(f"EXEC_RESUMED_DETACHED -> thread={tid} | pid={pid} | cwd={cwd} | start_line={start_lines}")
             print(f"EXEC_LOG: {exec_log}")
             print(f"Next incremental read: --from-line {start_lines + 1}")
-            print(f"WATCH_CMD: drive_codex.py watch {tid} --from-line {start_lines + 1}")
+            print(f"WATCH_CMD: {watch_command(tid, start_lines + 1, args)}")
             return
 
         res = run_codex_exec_sync(
@@ -1171,7 +1190,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             print(
                 f"STILL_RUNNING: thread={tid} | pid={exec_pid} | exec_log={exec_log} "
                 f"(still active after {args.timeout}s; left running in background — "
-                f"resume waiting via: drive_codex.py watch {tid} --from-line {start_lines + 1})",
+                f"resume waiting via: {watch_command(tid, start_lines + 1, args)})",
                 file=sys.stderr,
             )
         else:
@@ -1190,7 +1209,12 @@ def cmd_send(args: argparse.Namespace) -> None:
             })
         print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
         print("=== INCREMENTAL OUTPUT ===")
-        print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
+        print(read_incremental(
+            tid, start_lines + 1,
+            show_tools=not args.no_tools,
+            facts_only=getattr(args, "facts_only", False),
+            full_prose=getattr(args, "full_prose", False),
+        ))
         if rc != 0:
             sys.exit(2 if rc == 124 else rc)
         return
@@ -1221,7 +1245,7 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     if args.no_wait:
         print(f"Next incremental read: --from-line {start_lines + 1}")
-        print(f"WATCH_CMD: drive_codex.py watch {tid} --from-line {start_lines + 1}")
+        print(f"WATCH_CMD: {watch_command(tid, start_lines + 1, args)}")
         return
 
     effective_start_timeout = args.start_timeout if (warn and args.start_timeout > 0) else None
@@ -1257,7 +1281,12 @@ def cmd_send(args: argparse.Namespace) -> None:
         print("=== PENDING QUESTIONS ===")
         print(format_pending_questions(thread, pending))
         print("=== INCREMENTAL OUTPUT ===")
-        print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
+        print(read_incremental(
+            tid, start_lines + 1,
+            show_tools=not args.no_tools,
+            facts_only=getattr(args, "facts_only", False),
+            full_prose=getattr(args, "full_prose", False),
+        ))
         return
     append_graph_event(thread["cwd"], {
         "event": "turn_done",
@@ -1271,7 +1300,12 @@ def cmd_send(args: argparse.Namespace) -> None:
     })
     print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
     print("=== INCREMENTAL OUTPUT ===")
-    print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
+    print(read_incremental(
+        tid, start_lines + 1,
+        show_tools=not args.no_tools,
+        facts_only=getattr(args, "facts_only", False),
+        full_prose=getattr(args, "full_prose", False),
+    ))
     if not ok:
         sys.exit(2)
 
@@ -1342,7 +1376,7 @@ def cmd_new(args: argparse.Namespace) -> None:
                 print(
                     f"STILL_RUNNING: thread={new_tid} | pid={exec_pid} | exec_log={exec_log} "
                     f"(still active after {args.timeout}s; left running in background — "
-                    f"resume waiting via: drive_codex.py watch {new_tid} --from-line 1)",
+                    f"resume waiting via: {watch_command(new_tid, 1, args)})",
                     file=sys.stderr,
                 )
             else:
@@ -1421,11 +1455,16 @@ def cmd_new(args: argparse.Namespace) -> None:
             run_workflow_sync(wf_cmd)
             auto_link_active_commander(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}", getattr(args, "commander", None))
         if args.no_wait_new:
-            print(f"WATCH_CMD: drive_codex.py watch {new_tid} --from-line 1")
+            print(f"WATCH_CMD: {watch_command(new_tid, 1, args)}")
             print_parallel_candidates(project_dir, args.workflow_node or f"s-{new_tid[:8]}", new_tid)
         if not args.no_wait_new:
             print("=== NEW THREAD READOUT ===")
-            print(read_incremental(new_thread["id"], 1, show_tools=not getattr(args, "no_tools", False), facts_only=getattr(args, "facts_only", False)))
+            print(read_incremental(
+                new_thread["id"], 1,
+                show_tools=not getattr(args, "no_tools", False),
+                facts_only=getattr(args, "facts_only", False),
+                full_prose=getattr(args, "full_prose", False),
+            ))
         if not ok:
             sys.exit(2 if rc == 124 else rc)
         return
@@ -1488,7 +1527,8 @@ def cmd_new(args: argparse.Namespace) -> None:
         )
         sys.exit(3)
 
-    inc = read_incremental(ltid, start_lines + 1, show_tools=True)
+    # The Launcher readout is internal: keep it intact for thread resolution.
+    inc = read_incremental(ltid, start_lines + 1, show_tools=True, full_prose=True)
     # Extract candidate new UUIDs (excluding launcher ID and project UUIDs)
     found_uuids = [u for u in UUID_RE.findall(inc) if u.lower() != ltid.lower()]
     new_thread = None
@@ -1571,11 +1611,16 @@ def cmd_new(args: argparse.Namespace) -> None:
         run_workflow_sync(wf_cmd)
         auto_link_active_commander(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}", getattr(args, "commander", None))
     if args.no_wait_new:
-        print(f"WATCH_CMD: drive_codex.py watch {new_thread['id']} --from-line 1")
+        print(f"WATCH_CMD: {watch_command(new_thread['id'], 1, args)}")
         print_parallel_candidates(project_dir, args.workflow_node or f"s-{new_thread['id'][:8]}", new_thread["id"])
     if not args.no_wait_new:
         print("=== NEW THREAD READOUT ===")
-        print(read_incremental(new_thread["id"], 1, show_tools=True))
+        print(read_incremental(
+            new_thread["id"], 1,
+            show_tools=not args.no_tools,
+            facts_only=getattr(args, "facts_only", False),
+            full_prose=getattr(args, "full_prose", False),
+        ))
     if not ok:
         sys.exit(2)
 
@@ -1999,7 +2044,12 @@ def cmd_reply(args: argparse.Namespace) -> None:
         return
     print(f"STATUS: {status} | total_lines={total_lines} (new={total_lines - start_lines})")
     print("=== INCREMENTAL OUTPUT ===")
-    print(read_incremental(tid, start_lines + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
+    print(read_incremental(
+        tid, start_lines + 1,
+        show_tools=not args.no_tools,
+        facts_only=getattr(args, "facts_only", False),
+        full_prose=getattr(args, "full_prose", False),
+    ))
     if not ok:
         sys.exit(2)
 
@@ -2090,7 +2140,12 @@ def cmd_watch(args: argparse.Namespace) -> None:
                         if ev_type in ("task_complete", "turn_aborted"):
                             print(f"EVENT: {ev_type} | thread={tid} | title={th['title'][:60]} | total_lines={total} (new={total - base})")
                             print("=== INCREMENTAL OUTPUT ===")
-                            print(read_incremental(tid, base + 1, show_tools=not args.no_tools, facts_only=getattr(args, "facts_only", False)))
+                            print(read_incremental(
+                                tid, base + 1,
+                                show_tools=not args.no_tools,
+                                facts_only=getattr(args, "facts_only", False),
+                                full_prose=getattr(args, "full_prose", False),
+                            ))
                             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -2210,6 +2265,7 @@ def cmd_review(args: argparse.Namespace) -> None:
             poll=args.poll,
             no_tools=args.no_tools,
             facts_only=False,
+            full_prose=True,
             ignore_questions=False,
             branch=args.branch,
             commander=getattr(args, "commander", None),
@@ -2239,6 +2295,7 @@ def cmd_review(args: argparse.Namespace) -> None:
             poll=args.poll,
             no_tools=args.no_tools,
             facts_only=False,
+            full_prose=True,
             workflow_node=args.workflow_node,
             workflow_from=args.workflow_from,
             workflow_kind=args.workflow_kind,
@@ -2286,6 +2343,7 @@ def main() -> None:
     p_send.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
     p_send.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
     p_send.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest (files, commands, data paths) and omit Codex prose")
+    p_send.add_argument("--full-prose", action="store_true", help="Read all assistant prose without the compact character cap")
     p_send.add_argument("--ignore-questions", action="store_true", help="Keep waiting even if Codex emits request_user_input_async")
     p_send.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_send.set_defaults(func=cmd_send)
@@ -2299,6 +2357,7 @@ def main() -> None:
     p_new.add_argument("--sandbox", default="auto", choices=["auto", "read-only", "workspace-write", "danger-full-access"], help="Sandbox mode for `codex exec` (default: auto -> --approve-for-me)")
     p_new.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
     p_new.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest and omit Codex prose")
+    p_new.add_argument("--full-prose", action="store_true", help="Read all assistant prose without the compact character cap")
     p_new.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_new.add_argument("-p", "--prompt", help="Initial prompt for the new session")
     p_new.add_argument("-f", "--prompt-file", help="Read initial prompt from file")
@@ -2372,6 +2431,7 @@ def main() -> None:
     p_reply.add_argument("--poll", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
     p_reply.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
     p_reply.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest and omit Codex prose")
+    p_reply.add_argument("--full-prose", action="store_true", help="Read all assistant prose without the compact character cap")
     p_reply.add_argument("--branch", help="Optional branch/lane name for graph.jsonl")
     p_reply.set_defaults(func=cmd_reply)
 
@@ -2386,6 +2446,7 @@ def main() -> None:
     p_watch.add_argument("--ignore-call-ids", nargs="+", help="Question call_ids to ignore (e.g. already replied in follow-up queue)")
     p_watch.add_argument("--no-tools", action="store_true", help="Hide tool calls in incremental readout")
     p_watch.add_argument("--facts-only", action="store_true", help="Return only ground-truth Facts Digest on completion and omit Codex prose")
+    p_watch.add_argument("--full-prose", action="store_true", help="Read all assistant prose without the compact character cap")
     p_watch.set_defaults(func=cmd_watch)
 
     p_rev = sub.add_parser("review", help="Dispatch a risk-triggered read-only Codex independent review of an Agy session or proposal")
