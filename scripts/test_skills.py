@@ -628,7 +628,7 @@ class CodexTests(OfflineTest):
         with mock.patch.object(self.codex.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="Readout\n")) as run:
             out = self.codex.read_incremental(TID, 42)
             cmd = run.call_args.args[0]
-            self.assertEqual(cmd[cmd.index("-m") + 1], "2200")
+            self.assertEqual(cmd[cmd.index("-m") + 1], "1500")
             self.assertIn("--compact", cmd)
             self.assertIn("--facts-first", cmd)
             self.assertIn(f"read_session.py read {TID} --from-line 42 -m 0", out)

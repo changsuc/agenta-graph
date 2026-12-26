@@ -14,6 +14,7 @@ Capabilities:
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import glob
 import json
@@ -42,6 +43,9 @@ DEFAULT_CODEX_CANDIDATES = [
 ]
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 THINKING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+COMPACT_PROSE_CHARS = 1500
+COMPACT_READOUT_CHARS = 3000
+COMPACT_STDOUT_CHARS = 4000
 NO_POPUP_PROTOCOL_NOTE = (
     "[指挥官协作约定] 本会话由外部指挥官通过 codex queue 驱动。"
     "遇到需要确认的越界改动、方案歧义、权限或高风险决策时，请不要调用 "
@@ -721,6 +725,58 @@ def wait_for_turn_complete(
     return False, "timeout", last_count
 
 
+def compact_readout(output: str, thread_id: str, from_line: int) -> str:
+    """Bound the entire compact readout, preserving the latest reply and cursor."""
+    hint = f"Full readout: read_session.py read {thread_id} --from-line {from_line} -m 0 --all\n"
+    output = output.rstrip("\n") + "\n"
+    budget = COMPACT_READOUT_CHARS - len(hint)
+    if len(output) > budget:
+        notice = "\n[Compact readout truncated. See full readout command below.]\n"
+        facts, boundary, remainder = output.partition("=== END TURN FACTS DIGEST ===\n")
+        facts_budget = budget - len(notice) - len(boundary) - len(remainder)
+        if boundary and facts_budget >= 200:
+            output = facts[:facts_budget].rstrip() + notice + boundary + remainder
+        else:
+            # Fallback for long headers, diagnostics, or readouts without a facts digest.
+            allowance = budget - len(notice)
+            tail = int(allowance * 0.65)
+            output = output[:allowance - tail] + notice + output[-tail:]
+    return output + hint
+
+
+class CompactStdout:
+    """Stream command status immediately while reserving a bounded exit tail."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.tail_budget = 500
+        self.remaining = COMPACT_STDOUT_CHARS - self.tail_budget
+        self.tail = ""
+        self.overflow = False
+
+    def write(self, value):
+        head = value[:self.remaining]
+        if head:
+            self.stream.write(head)
+            self.remaining -= len(head)
+        self.tail += value[len(head):]
+        if len(self.tail) > self.tail_budget:
+            self.overflow = True
+            self.tail = self.tail[-self.tail_budget:]
+        return len(value)
+
+    def flush(self):
+        self.stream.flush()
+
+    def finish(self):
+        if self.overflow:
+            notice = "\n[Output truncated. Use read_session.py or drive_codex.py pending for full details.]\n"
+            self.stream.write(notice + self.tail[-(self.tail_budget - len(notice)):])
+        else:
+            self.stream.write(self.tail)
+        self.stream.flush()
+
+
 def read_incremental(
     thread_id: str,
     from_line: int,
@@ -745,13 +801,12 @@ def read_incremental(
         if full_prose:
             cmd.extend(["-m", "0", "--all"])
         else:
-            cmd.extend(["-m", "2200", "--compact"])
+            cmd.extend(["-m", str(COMPACT_PROSE_CHARS), "--compact"])
     p = subprocess.run(cmd, capture_output=True, text=True)
-    if p.returncode != 0:
-        return p.stdout + "\n" + p.stderr
+    output = p.stdout + "\n" + p.stderr if p.returncode != 0 else p.stdout
     if not full_prose and not facts_only:
-        return p.stdout + f"Full readout: read_session.py read {thread_id} --from-line {from_line} -m 0 --all\n"
-    return p.stdout
+        return compact_readout(output, thread_id, from_line)
+    return output
 
 
 def watch_command(thread_id: str, from_line: int, args: argparse.Namespace) -> str:
@@ -1547,7 +1602,10 @@ def cmd_new(args: argparse.Namespace) -> None:
 
     if not new_thread:
         print("=== LAUNCHER INCREMENTAL OUTPUT ===")
-        print(inc)
+        if not (getattr(args, "full_prose", False) or getattr(args, "facts_only", False)):
+            print(compact_readout(inc, ltid, start_lines + 1))
+        else:
+            print(inc)
         sys.exit("WARNING: Could not resolve newly created threadId in SQLite. Check launcher output above.")
 
     actual_model, actual_effort = extract_thread_model_effort(new_thread["rollout_path"])
@@ -2487,7 +2545,15 @@ def main() -> None:
     p_rev.set_defaults(func=cmd_review)
 
     args = parser.parse_args()
-    args.func(args)
+    if args.cmd in {"watch", "send", "new"} and not (args.full_prose or args.facts_only):
+        output = CompactStdout(sys.stdout)
+        try:
+            with contextlib.redirect_stdout(output):
+                args.func(args)
+        finally:
+            output.finish()
+    else:
+        args.func(args)
 
 
 if __name__ == "__main__":

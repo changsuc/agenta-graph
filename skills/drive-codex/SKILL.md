@@ -30,7 +30,7 @@ python3 "$D/drive_codex.py" watch --project /path/to/project --events question,c
 
 ## Read results with minimal context
 
-`new`, `send`, `watch`, and `reply` default to a capped Facts Digest plus the latest assistant reply (2,200 characters of prose, 35% head and 65% tail when truncated). Facts cover the range (12 unique paths, 8 failed and 6 recent commands at most). Verify raw files and exit codes before prose.
+`new`, `send`, `watch`, and `reply` default to a capped Facts Digest plus the latest assistant reply (1,500 characters of prose, 35% head and 65% tail when truncated). The compact readout is capped at 3,000 characters, with a 4,000-character stdout limit for default new/send/watch. Facts cover the range (12 unique paths, 8 failed and 6 recent commands at most). Verify raw files and exit codes before prose.
 - `--facts-only` omits prose. `--full-prose` restores all assistant prose from the range without the character cap. `review` uses full prose.
 - Full read command (`read_session.py read <thread_id> --from-line <N> -m 0 --all`).
 
@@ -46,7 +46,7 @@ python3 "$D/watch_job.py" --host <ssh_host> --slurm 1001,1002 --slurm 1003 \
 python3 "$D/watch_job.py" --pid 1234 --pid 5678 --progress-cmd 'wc -l < progress.csv'
 ```
 
-Watch once per batch; all targets must complete for exit 0. Failure (1), deadline (2), stall (3), or repeated SSH failures (4) wake immediately. The watcher checks accounting/PID disappearance, leaves jobs untouched, and skips stalls for queued-only allocations. Progress is a shared batch signal. Defaults: 30s poll, 1800s deadline, 3 unchanged intervals, 3 SSH failures, 20s probe timeout. Use `--verbose` for stdout heartbeats or `--log-file <path>` for timestamped heartbeats; otherwise only the final summary prints.
+Watch once per batch; all targets must complete for exit 0. Failure (1), deadline (2), stall (3), or repeated SSH failures (4) wake immediately. The watcher checks accounting/PID disappearance, leaves jobs untouched, and skips stalls for queued-only allocations. Progress is a shared batch signal. Defaults: 30s poll, 1800s deadline, 3 unchanged intervals, 3 SSH failures, 20s probe timeout. Use `--verbose` for stdout heartbeats or `--log-file <path>` for timestamped heartbeats; otherwise only the final summary prints (at most 15 lines and 1,500 characters). Truncated final details are recorded with --log-file.
 
 ## Ownership, audit, and closure
 

@@ -58,7 +58,40 @@ chmod +x scripts/install.sh
 ### 2. Configure Notifications (Optional)
 Copy `hooks/notify.example.json` to `~/.gemini/config/notify.json` and customize `macos` / `feishu` settings (or adjust toggles directly from the extension's toolbar Settings popover). Never commit your personal `~/.gemini/config/notify.json`.
 
-### 3. Develop & Test the Extension
+### 3. Configure the Context Guard
+
+Register `hooks/context_guard.py` as an Antigravity `PreToolUse` command using its absolute checkout path. It accepts the hook's JSON on stdin and emits one JSON decision on stdout. The guard defaults to PDF text extraction, rejects hand-written while/sleep polling, and limits bare SSH probes to three calls per 900 seconds per top-level conversation. Subagent SSH calls are exempt.
+
+Optional machine-local configuration lives at `~/.gemini/config/context_guard.json` (override with `AGY_CONTEXT_GUARD_CONFIG`). An example configuration follows.
+
+```json
+{
+  "command_denies": [
+    {
+      "pattern": "\\bexample-inspect\\b",
+      "exclude_pattern": "--summary",
+      "reason": "Use the aggregate status summary."
+    }
+  ],
+  "ssh_guard": {
+    "enabled": true,
+    "max_calls": 3,
+    "window_seconds": 900,
+    "state_file": "/tmp/agy_context_guard_state.json",
+    "status_hint": "Use an aggregate status script or a separate Ops Sub-Cmd."
+  }
+}
+```
+
+Append `# guard:allow` to a command for a one-off bypass, or set `AGY_CONTEXT_GUARD_BYPASS=1` in the hook environment. Explicit PDF `ContentLayers` always take precedence. Keep machine-local configuration outside the repository.
+
+Run the offline Python regression suite from the repository root.
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+### 4. Develop & Test the Extension
 ```bash
 cd extension
 npm install

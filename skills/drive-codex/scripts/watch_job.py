@@ -16,6 +16,7 @@ FAILURE_STATES = {
     "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED", "SPECIAL_EXIT",
 }
 RUNNING_STATES = {"RUNNING", "COMPLETING", "STAGE_OUT"}
+SUMMARY_MAX_CHARS = 1500
 
 
 class ProbeError(Exception):
@@ -161,20 +162,34 @@ def watch(args, log=None):
             print(f"{timestamp} {one_line(message)}", file=log, flush=True)
 
     def finish(status, message):
-        print(f"ELAPSED: {time.monotonic() - started:.1f}s")
+        lines = [f"ELAPSED: {time.monotonic() - started:.1f}s"]
         if slurm:
             counts = Counter()
             for _, states in slurm.values():
                 counts.update(states)
             targets = ", ".join(f"{job}={state}" for job, (state, _) in slurm.items())
-            print(f"SLURM_STATES: {format_counts(counts)} | targets: {targets}")
+            lines.append(one_line(f"SLURM_STATES: {format_counts(counts)} | targets: {targets}"))
         if pids:
             targets = ", ".join(f"{pid}={state}" for pid, state in pids.items())
-            print(f"PID_STATES: {format_counts(Counter(pids.values()))} | targets: {targets}")
+            lines.append(f"PID_STATES: {format_counts(Counter(pids.values()))} | targets: {targets}")
         progress = " | ".join(last_progress) if last_progress is not None else "(unavailable)"
-        print(f"LAST_PROGRESS: {one_line(progress)}")
-        print(f"DETAIL: {one_line(message)}")
-        print(f"STATUS: {status}", flush=True)
+        lines.extend([f"LAST_PROGRESS: {one_line(progress)}", f"DETAIL: {one_line(message)}", f"STATUS: {status}"])
+        if not args.verbose and sum(len(line) + 1 for line in lines) > SUMMARY_MAX_CHARS:
+            if log is not None:
+                for line in lines:
+                    heartbeat(line)
+            notice = "[Summary truncated. See --log-file for full details.]" if log is not None else (
+                "[Summary truncated. Use --log-file to capture full details.]"
+            )
+            # Each field retains a share of the budget, including the final status.
+            budget = SUMMARY_MAX_CHARS - len(notice) - len(lines) - 1
+            for index, line in enumerate(lines):
+                allowance = budget // (len(lines) - index)
+                if len(line) > allowance:
+                    lines[index] = line[:allowance - 3] + "..."
+                budget -= len(lines[index])
+            lines.insert(-1, notice)
+        print("\n".join(lines), flush=True)
         return {"completed": 0, "failed": 1, "timeout": 2, "stalled": 3, "ssh_error": 4}[status]
 
     while True:
