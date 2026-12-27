@@ -51,6 +51,27 @@ class WatchJobOutputTests(legacy.OfflineTest):
         self.assertTrue(output.endswith("STATUS: failed\n"))
         self.assertIn("x" * 5000 + " error-end", log.read_text())
 
+    def test_ready_cmd_wakes_mainline_early_while_job_running(self):
+        self.stub("squeue", "print('123|RUNNING|node')")
+        self.stub("ready-check", "print('core 85% complete')")
+        output = self.run_cli(
+            legacy.WATCH, "--slurm", 123, "--poll", 0.01,
+            "--ready-cmd", "ready-check", expected=5,
+        )
+        self.assertIn("CORE_READY: core 85% complete", output)
+        self.assertTrue(output.endswith("STATUS: core_ready\n"))
+
+    def test_budget_hours_persists_across_watcher_restarts(self):
+        self.stub("squeue", "print('123|RUNNING|node')")
+        state = self.project / "watch_state.json"
+        state.write_text(json.dumps({"first_started_epoch": 1.0}), encoding="utf-8")
+        output = self.run_cli(
+            legacy.WATCH, "--slurm", 123, "--poll", 0.01,
+            "--budget-hours", 1, "--state", state, expected=6,
+        )
+        self.assertIn("BUDGET_EXCEEDED:", output)
+        self.assertTrue(output.endswith("STATUS: budget_exceeded\n"))
+
 
 class DriveCodexOutputTests(legacy.OfflineTest):
     def setUp(self):

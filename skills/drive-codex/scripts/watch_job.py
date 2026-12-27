@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import json
 import os
 import shlex
 import signal
@@ -144,9 +145,39 @@ def progress_value(args):
     return tuple(values) if values else None
 
 
+def load_or_init_budget_start(state_path):
+    now = time.time()
+    if not state_path:
+        return now
+    try:
+        with open(state_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("first_started_epoch"), (int, float)):
+            return float(data["first_started_epoch"])
+    except (OSError, ValueError, TypeError):
+        pass
+    payload = {
+        "first_started_epoch": now,
+        "first_started_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds"),
+    }
+    try:
+        parent = os.path.dirname(os.path.abspath(state_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{state_path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, state_path)
+    except OSError:
+        pass
+    return now
+
+
 def watch(args, log=None):
     started = time.monotonic()
     args.deadline = started + args.timeout if args.timeout else None
+    budget_start = load_or_init_budget_start(args.state) if args.budget_hours else None
+    budget_seconds = args.budget_hours * 3600.0 if args.budget_hours else None
     slurm = {job: ("unknown", Counter({"UNKNOWN": 1})) for job in args.slurm}
     pids = {pid: "unknown" for pid in args.pid}
     last_progress = None
@@ -190,7 +221,15 @@ def watch(args, log=None):
                 budget -= len(lines[index])
             lines.insert(-1, notice)
         print("\n".join(lines), flush=True)
-        return {"completed": 0, "failed": 1, "timeout": 2, "stalled": 3, "ssh_error": 4}[status]
+        return {
+            "completed": 0,
+            "failed": 1,
+            "timeout": 2,
+            "stalled": 3,
+            "ssh_error": 4,
+            "core_ready": 5,
+            "budget_exceeded": 6,
+        }[status]
 
     while True:
         try:
@@ -216,6 +255,21 @@ def watch(args, log=None):
             incomplete = [state for state, _ in slurm.values() if state != "completed"]
             if not incomplete and not active_pids:
                 return finish("completed", "All monitored allocations completed or PIDs exited.")
+
+            if args.ready_cmd:
+                probing = "core readiness check"
+                ready = probe(args, args.ready_cmd, allow_failure=True)
+                if ready.returncode == 0:
+                    detail = one_line(ready.stdout.strip()) or "Core readiness check passed."
+                    return finish("core_ready", f"CORE_READY: {detail}. Advance mainline now; long-tail jobs left running.")
+
+            if budget_seconds is not None and (time.time() - budget_start) >= budget_seconds:
+                elapsed_h = (time.time() - budget_start) / 3600.0
+                return finish(
+                    "budget_exceeded",
+                    f"BUDGET_EXCEEDED: {elapsed_h:.2f}h >= {args.budget_hours:g}h cumulative wall budget. "
+                    "Pause mechanical retries and escalate (demote to background / accelerate / cancel). Job left untouched.",
+                )
 
             # Queued-only allocations (with no live PIDs) do not advance progress or count as stalled.
             if active_jobs or active_pids:
@@ -265,6 +319,9 @@ def main():
     parser.add_argument("--pid", action="append", default=[], help="PIDs to monitor (repeat or comma-separate)")
     parser.add_argument("--progress-cmd", help="Shell command that prints a stable progress value")
     parser.add_argument("--progress-file", help="Progress file measured in bytes (missing file counts as zero)")
+    parser.add_argument("--ready-cmd", help="Shell command returning exit 0 when core deliverables are ready (early wakeup, exit 5)")
+    parser.add_argument("--budget-hours", type=float, default=0, help="Cumulative wall-clock budget in hours before escalation (exit 6; 0 = disabled)")
+    parser.add_argument("--state", help="Optional JSON state path to persist cumulative budget start across watcher restarts")
     parser.add_argument("--poll", type=float, default=30)
     parser.add_argument("--timeout", type=float, default=1800, help="Watch deadline in seconds (0 = unlimited)")
     parser.add_argument("--stall-checks", type=int, default=3, help="Unchanged progress intervals (0 = disabled)")
@@ -286,8 +343,8 @@ def main():
         parser.error("specify --slurm or --pid")
     if args.poll <= 0 or args.ssh_timeout <= 0 or args.ssh_fail_limit <= 0:
         parser.error("--poll, --ssh-timeout and --ssh-fail-limit must be positive")
-    if args.timeout < 0 or args.stall_checks < 0:
-        parser.error("--timeout and --stall-checks must be nonnegative")
+    if args.timeout < 0 or args.stall_checks < 0 or args.budget_hours < 0:
+        parser.error("--timeout, --stall-checks and --budget-hours must be nonnegative")
     if args.log_file:
         with open(args.log_file, "a", encoding="utf-8") as log:
             return watch(args, log)

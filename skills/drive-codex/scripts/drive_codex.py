@@ -54,8 +54,8 @@ NO_POPUP_PROTOCOL_NOTE = (
 )
 COMPUTE_DISPATCH_CONTRACT = (
     "[Compute Dispatch Contract]\n"
-    "Before launch, estimate total runtime, check live GPU/CPU capacity and partition limits, and split independent cases for parallel execution.\n"
-    "Give heavy compute and remote commands hard timeouts and observable progress; monitor with watch_job.py.\n"
+    "Run all real compute on remote servers/clusters (never on the local Mac); check live GPU/CPU capacity first, run a <=15 min pilot before new heavy (>2h) batches, and split P0 mainline from P1/P2 background sweeps so P2 never blocks mainline or starves P0 slots.\n"
+    "Give heavy compute and remote commands hard timeouts and observable progress; monitor with watch_job.py (--ready-cmd for early mainline wakeup; --budget-hours/--state for cumulative budget escalation).\n"
     "For work over 5 minutes, launch detached with checkpoints and immediately end this turn with JobID/PID, log and checkpoint paths, and a status command; put the JobID/PID, log and checkpoint paths in the final 5 lines of the reply."
 )
 CODEX_CONFIG_PATH = os.path.expanduser("~/.codex/config.toml")
@@ -267,7 +267,7 @@ def print_parallel_candidates(project_dir: str, node_id: str, session_id: str) -
         return
 
     nodes = workflow.get("nodes", [])
-    edges = [e for e in workflow.get("edges", []) if e.get("kind") != "ref"]
+    edges = [e for e in workflow.get("edges", []) if e.get("kind") not in ("ref", "ops")]
     # The current branch and its downstream dependencies cannot advance independently.
     excluded = {node_id} | {n["id"] for n in nodes if n.get("session_id") == session_id}
     while True:

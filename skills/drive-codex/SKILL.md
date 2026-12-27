@@ -46,7 +46,7 @@ python3 "$D/watch_job.py" --host <ssh_host> --slurm 1001,1002 --slurm 1003 \
 python3 "$D/watch_job.py" --pid 1234 --pid 5678 --progress-cmd 'wc -l < progress.csv'
 ```
 
-Watch once per batch; all targets must complete for exit 0. Failure (1), deadline (2), stall (3), or repeated SSH failures (4) wake immediately. The watcher checks accounting/PID disappearance, leaves jobs untouched, and skips stalls for queued-only allocations. Progress is a shared batch signal. Defaults: 30s poll, 1800s deadline, 3 unchanged intervals, 3 SSH failures, 20s probe timeout. Use `--verbose` for stdout heartbeats or `--log-file <path>` for timestamped heartbeats; otherwise only the final summary prints (at most 15 lines and 1,500 characters). Truncated final details are recorded with --log-file.
+Watch once per batch; all targets must complete for exit 0, unless `--ready-cmd` returns exit 0 early (`core_ready`, exit 5) to unblock mainline while long-tail jobs keep running. Failure (1), deadline (2), stall (3), repeated SSH failures (4), or `--budget-hours` (persisted via `--state`) cumulative budget escalation (6) wake immediately. The watcher checks accounting/PID disappearance, leaves jobs untouched, and skips stalls for queued-only allocations. Progress is a shared batch signal. Defaults: 30s poll, 1800s deadline, 3 unchanged intervals, 3 SSH failures, 20s probe timeout. Use `--verbose` for stdout heartbeats or `--log-file <path>` for timestamped heartbeats; otherwise only the final summary prints (at most 15 lines and 1,500 characters). Truncated final details are recorded with --log-file.
 
 ## Ownership, audit, and closure
 
