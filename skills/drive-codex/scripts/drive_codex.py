@@ -55,7 +55,7 @@ NO_POPUP_PROTOCOL_NOTE = (
 )
 COMPUTE_DISPATCH_CONTRACT = (
     "[Compute Dispatch Contract]\n"
-    "Check live capacity and compute remotely only; before fanning out an unverified (cluster, env, solver) path, run 1 representative pilot—inspect at ~15 min (never auto-kill on that timer or pass on status/load alone), verify logged stage/compute step + non-empty checkpoint (stop only on errors, stalled stage, or exceeded system-sized pilot budget), then launch siblings directly with full-job wall-times sized to measured T_step and no pilot cutoff.\n"
+    "Check live capacity and compute remotely only; launch small independent batches (<=4 jobs) or mature recipes directly without serial piloting—for larger (>=5) or dependency-chained batches on an unverified (cluster, env, solver) path, run 1 representative pilot first (inspect at ~15 min, never auto-kill on that timer or pass on status/load alone; verify logged step + non-empty checkpoint), then launch siblings directly with full-job wall-times and no pilot cutoff.\n"
     "Separate P0 mainline from P1/P2 background sweeps; give heavy compute and remote commands hard full-job wall-time limits and observable progress, monitoring with watch_job.py (--ready-cmd for early mainline wakeup; --budget-hours/--state for cumulative budget escalation).\n"
     "For work over 5 minutes, launch detached with atomic checkpoints and immediately end this turn with JobID/PID, log and checkpoint paths, and a status command; put the JobID/PID, log and checkpoint paths in the final 5 lines of the reply."
 )
