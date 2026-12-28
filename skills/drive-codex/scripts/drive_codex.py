@@ -26,6 +26,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -54,7 +55,7 @@ NO_POPUP_PROTOCOL_NOTE = (
 )
 COMPUTE_DISPATCH_CONTRACT = (
     "[Compute Dispatch Contract]\n"
-    "Run all real compute on remote servers/clusters (never on the local Mac); check live GPU/CPU capacity first, run a <=15 min pilot before new heavy (>2h) batches, and split P0 mainline from P1/P2 background sweeps so P2 never blocks mainline or starves P0 slots.\n"
+    "Run all real compute on remote servers/clusters (never on the local Mac); check live GPU/CPU capacity first, verify a <=15 min representative pilot (real compute step, inputs, checkpoint resume; zero-progress timeout = failed) before new heavy/new-env/dependent batches, and split P0 mainline from P1/P2 background sweeps.\n"
     "Give heavy compute and remote commands hard timeouts and observable progress; monitor with watch_job.py (--ready-cmd for early mainline wakeup; --budget-hours/--state for cumulative budget escalation).\n"
     "For work over 5 minutes, launch detached with checkpoints and immediately end this turn with JobID/PID, log and checkpoint paths, and a status command; put the JobID/PID, log and checkpoint paths in the final 5 lines of the reply."
 )
@@ -908,7 +909,7 @@ def _exec_log_path(project_dir: str, prefix: str) -> Path:
         base = Path("/tmp") / "agy_codex_exec_logs"
         base.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    return base / f"{prefix}_{stamp}.jsonl"
+    return base / f"{prefix}_{stamp}_{uuid.uuid4().hex[:8]}.jsonl"
 
 
 def _terminate_process_group(pid: int, grace: float = 3.0) -> None:

@@ -72,6 +72,47 @@ class WatchJobOutputTests(legacy.OfflineTest):
         self.assertIn("BUDGET_EXCEEDED:", output)
         self.assertTrue(output.endswith("STATUS: budget_exceeded\n"))
 
+    def test_transient_probe_failure_recovers_and_cli_aliases_work(self):
+        self.stub("squeue", """
+            from pathlib import Path
+            import sys
+            c = Path('count.txt')
+            n = int(c.read_text()) + 1 if c.exists() else 1
+            c.write_text(str(n))
+            if n <= 2:
+                sys.exit('transient slurmctld timeout')
+        """)
+        self.stub("sacct", "print('123|COMPLETED|0:0')")
+        output = self.run_cli(
+            legacy.WATCH, "--slurm", 123,
+            "--interval", 0.01, "--deadline", 10, "--stall-intervals", 3,
+            expected=0,
+        )
+        self.assertTrue(output.endswith("STATUS: completed\n"))
+
+    def test_dependency_never_satisfied_and_missing_ready_cmd_fail_immediately(self):
+        self.stub("squeue", "print('123|PENDING|(DependencyNeverSatisfied)')")
+        output = self.run_cli(legacy.WATCH, "--slurm", 123, "--poll", 0.01, expected=1)
+        self.assertIn("DependencyNeverSatisfied", output)
+        self.assertTrue(output.endswith("STATUS: failed\n"))
+
+        self.stub("squeue", "print('123|RUNNING|node')")
+        output = self.run_cli(
+            legacy.WATCH, "--slurm", 123, "--poll", 0.01,
+            "--ready-cmd", "nonexistent_ready_check_binary_xyz", expected=1,
+        )
+        self.assertIn("not executable/found", output)
+        self.assertTrue(output.endswith("STATUS: failed\n"))
+
+    def test_pid_probe_unexpected_error_does_not_false_complete(self):
+        self.stub("ssh", "import sys\nsys.stderr.write('remote shell glitch\\n')\nsys.exit(2)")
+        output = self.run_cli(
+            legacy.WATCH, "--host", "mock-host", "--pid", 999999,
+            "--poll", 0.01, "--ssh-fail-limit", 2, expected=1,
+        )
+        self.assertIn("Monitoring probe failed", output)
+        self.assertTrue(output.endswith("STATUS: failed\n"))
+
 
 class DriveCodexOutputTests(legacy.OfflineTest):
     def setUp(self):
@@ -180,6 +221,15 @@ class DriveCodexOutputTests(legacy.OfflineTest):
                     output = self.invoke(self.codex, command, *args, flag)
                     self.assertIn("A" * 6000, output)
                     self.assertNotIn("Output truncated", output)
+
+
+    def test_exec_log_path_unique_under_frozen_timestamp(self):
+        frozen = self.codex.dt.datetime(2026, 12, 28, 17, 24, 41, 709652)
+        with mock.patch.object(self.codex.dt, "datetime") as mock_dt:
+            mock_dt.now.return_value = frozen
+            p1 = self.codex._exec_log_path(str(self.project), "resume_01a2b7c3")
+            p2 = self.codex._exec_log_path(str(self.project), "resume_01a2b7c3")
+        self.assertNotEqual(p1, p2)
 
 
 if __name__ == "__main__":

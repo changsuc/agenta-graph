@@ -85,9 +85,12 @@ def slurm_state(args, job_id, heartbeat):
                 raise ProbeError(f"Unexpected squeue row: {line!r}")
             state = fields[1].strip()
             state = state.split()[0].rstrip("+") if state else "UNKNOWN"
+            reason = fields[2].strip()
             queue_counts[state] += 1
             if state in FAILURE_STATES:
-                return "failed", queue_counts, f"SLURM_FAILURE: job={fields[0]} state={state} reason={fields[2]}"
+                return "failed", queue_counts, f"SLURM_FAILURE: job={fields[0]} state={state} reason={reason}"
+            if state == "PENDING" and "DependencyNeverSatisfied" in reason:
+                return "failed", queue_counts, f"SLURM_FAILURE: job={fields[0]} state={state} reason={reason}"
             has_child_allocations = has_child_allocations or fields[0].strip() != job_id
         queue_state = "running" if any(state in RUNNING_STATES for state in queue_counts) else "queued"
         if not has_child_allocations:
@@ -168,22 +171,21 @@ def load_or_init_budget_start(state_path):
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
         os.replace(tmp, state_path)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise ProbeError(f"Cannot persist budget state {state_path!r}: {exc}") from exc
     return now
 
 
 def watch(args, log=None):
     started = time.monotonic()
     args.deadline = started + args.timeout if args.timeout else None
-    budget_start = load_or_init_budget_start(args.state) if args.budget_hours else None
-    budget_seconds = args.budget_hours * 3600.0 if args.budget_hours else None
     slurm = {job: ("unknown", Counter({"UNKNOWN": 1})) for job in args.slurm}
     pids = {pid: "unknown" for pid in args.pid}
     last_progress = None
     previous_progress = None
     unchanged = {}
     ssh_failures = 0
+    probe_failures = 0
 
     def heartbeat(message):
         if args.verbose:
@@ -231,6 +233,16 @@ def watch(args, log=None):
             "budget_exceeded": 6,
         }[status]
 
+    if args.budget_hours:
+        try:
+            budget_start = load_or_init_budget_start(args.state)
+        except ProbeError as exc:
+            return finish("failed", f"Budget state error: {exc}")
+        budget_seconds = args.budget_hours * 3600.0
+    else:
+        budget_start = None
+        budget_seconds = None
+
     while True:
         try:
             for job, (state, _) in slurm.items():
@@ -246,8 +258,14 @@ def watch(args, log=None):
                     continue
                 probing = f"PID {pid}"
                 result = probe(args, f"LC_ALL=C kill -0 {pid}", allow_failure=True)
-                alive = result.returncode == 0 or "Operation not permitted" in result.stderr
-                pids[pid] = "alive" if alive else "exited"
+                if result.returncode == 0 or "Operation not permitted" in result.stderr:
+                    pids[pid] = "alive"
+                elif result.returncode == 1 and (not result.stderr.strip() or "No such process" in result.stderr):
+                    pids[pid] = "exited"
+                else:
+                    raise ProbeError(
+                        f"Unexpected kill -0 {pid} exit {result.returncode}: {result.stderr.strip()}"
+                    )
                 heartbeat(f"PID: {pid} {pids[pid]}")
 
             active_jobs = [job for job, (state, _) in slurm.items() if state == "running"]
@@ -262,6 +280,8 @@ def watch(args, log=None):
                 if ready.returncode == 0:
                     detail = one_line(ready.stdout.strip()) or "Core readiness check passed."
                     return finish("core_ready", f"CORE_READY: {detail}. Advance mainline now; long-tail jobs left running.")
+                if ready.returncode in (126, 127):
+                    return finish("failed", f"Ready command not executable/found (exit {ready.returncode}): {ready.stderr.strip()}")
 
             if budget_seconds is not None and (time.time() - budget_start) >= budget_seconds:
                 elapsed_h = (time.time() - budget_start) / 3600.0
@@ -294,17 +314,24 @@ def watch(args, log=None):
                 previous_progress = None
                 unchanged.clear()
             ssh_failures = 0
+            probe_failures = 0
         except WatchTimeout:
             return finish("timeout", f"Watch deadline reached during a probe ({probing}); job state may be unknown; job left untouched.")
         except ProbeError as exc:
             if not exc.ssh_error:
-                return finish("failed", f"Monitoring probe failed ({probing}): {exc}")
-            ssh_failures += 1
-            previous_progress = None
-            unchanged.clear()
-            heartbeat(f"SSH_FAILURE: {ssh_failures}/{args.ssh_fail_limit} | {probing} | {exc}")
-            if ssh_failures >= args.ssh_fail_limit:
-                return finish("ssh_error", f"SSH communication failed ({probing}): {exc}; job state is unknown. Check connectivity.")
+                probe_failures += 1
+                previous_progress = None
+                unchanged.clear()
+                heartbeat(f"PROBE_FAILURE: {probe_failures}/{args.ssh_fail_limit} | {probing} | {exc}")
+                if probe_failures >= args.ssh_fail_limit:
+                    return finish("failed", f"Monitoring probe failed ({probing}): {exc}")
+            else:
+                ssh_failures += 1
+                previous_progress = None
+                unchanged.clear()
+                heartbeat(f"SSH_FAILURE: {ssh_failures}/{args.ssh_fail_limit} | {probing} | {exc}")
+                if ssh_failures >= args.ssh_fail_limit:
+                    return finish("ssh_error", f"SSH communication failed ({probing}): {exc}; job state is unknown. Check connectivity.")
 
         remaining = args.deadline - time.monotonic() if args.deadline is not None else args.poll
         if remaining <= 0:
@@ -322,9 +349,9 @@ def main():
     parser.add_argument("--ready-cmd", help="Shell command returning exit 0 when core deliverables are ready (early wakeup, exit 5)")
     parser.add_argument("--budget-hours", type=float, default=0, help="Cumulative wall-clock budget in hours before escalation (exit 6; 0 = disabled)")
     parser.add_argument("--state", help="Optional JSON state path to persist cumulative budget start across watcher restarts")
-    parser.add_argument("--poll", type=float, default=30)
-    parser.add_argument("--timeout", type=float, default=1800, help="Watch deadline in seconds (0 = unlimited)")
-    parser.add_argument("--stall-checks", type=int, default=3, help="Unchanged progress intervals (0 = disabled)")
+    parser.add_argument("--poll", "--interval", dest="poll", type=float, default=30)
+    parser.add_argument("--timeout", "--deadline", dest="timeout", type=float, default=1800, help="Watch deadline in seconds (0 = unlimited)")
+    parser.add_argument("--stall-checks", "--stall-intervals", dest="stall_checks", type=int, default=3, help="Unchanged progress intervals (0 = disabled)")
     parser.add_argument("--ssh-fail-limit", type=int, default=3)
     parser.add_argument("--ssh-timeout", type=float, default=20, help="Hard timeout per probe in seconds")
     parser.add_argument("--verbose", action="store_true", help="Print polling heartbeats to stdout")
