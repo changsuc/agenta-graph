@@ -31,7 +31,7 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py models
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid_or_keyword_or_@latest>" -m "<prompt>"
 
 # Override model/effort when resuming an `exec` thread
-python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<exec_uuid>" --model "gpt-6.2-astra" --thinking xhigh -m "<prompt>"
+python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<exec_uuid>" --model "gpt-6.3-astra" --thinking xhigh -m "<prompt>"
 
 # For multi-line prompts, use --stdin or -f <file> to avoid shell escaping issues
 python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py send "<uuid>" --stdin <<'EOF'
@@ -62,8 +62,9 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/drive_codex.py new \
 ```
 - Returns `NEW_THREAD_ID`, `NEW_THREAD_CWD`, `NEW_THREAD_SOURCE` (`exec` by default, or `vscode` with `--desktop`), `NEW_THREAD_ROLLOUT`, `NEW_THREAD_MODEL`, `NEW_THREAD_THINKING`, and the initial turn readout (or `NEW_THREAD_PID` + `NEW_THREAD_EXEC_LOG` when `--no-wait-new` launches detached).
 - **Per-Task Model & Reasoning Effort (Default Routing Rule)**:
-  - **Theoretical review / scheme exploration / cross-model critique**: `-m "gpt-6.2-astra" --thinking xhigh`
+  - **Theoretical review / scheme exploration / cross-model critique**: `-m "gpt-6.3-astra" --thinking xhigh`
   - **Concrete implementation / benchmark execution / engineering ops**: `-m "gpt-6.2-sol" --thinking xhigh`
+  - **Scheduled status checks / routine cluster ops / watcher re-attach**: `-m "gpt-6.2-sol" --thinking medium` (or Agy `Gemini Helium (Medium)`)
   - Pass `-m`/`--model <slug>` and `--thinking` (alias `--effort`: `none|minimal|low|medium|high|xhigh|max|ultra`) — applied directly via `codex exec` (or forwarded into `create_thread` under `--desktop`).
 - **Sandbox Mode (`--sandbox`)**: Defaults to `auto` (`--approve-for-me`, automatic review + `workspace-write`). Use `--sandbox read-only` (default for `review`), `workspace-write`, or `danger-full-access` when needed.
 - **Desktop Mode No-Popup Convention**: When `--desktop` is used, `drive_codex.py new` automatically appends `[指挥官协作约定]` prohibiting mid-turn `request_user_input_async` popups (opt out with `--allow-async-questions`).

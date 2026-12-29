@@ -24,7 +24,8 @@ python3 "$D/drive_codex.py" watch --project /path/to/project --events question,c
 ```
 
 - `new` defaults to direct `codex exec --approve-for-me` (workspace-write). Pass `--desktop` for a Desktop-visible Launcher session. `send` routes exec threads to resume and Desktop threads to queue. Target UUID, title keyword, or `@latest`.
-- Choose via `models` (Astra for critique, Sol for implementation); set `--model` and `--thinking` on new/send (exec). Use `--stdin` or `-f` for multiline prompts.
+- Choose via `models` (theory/audit: `gpt-6.3-astra --thinking xhigh`; coding/benchmarks: `gpt-6.2-sol --thinking xhigh`; routine ops/checks: `gpt-6.2-sol --thinking medium` or Agy `Gemini Helium (Medium)`); set `--model` and `--thinking` on new/send (exec). Use `--stdin` or `-f` for multiline prompts.
+- **One major phase per Codex session**: Close/retire a Codex thread after its milestone is audited and committed, and spawn a fresh session for the next phase or independent track.
 - `new` returns NEW_THREAD_ID and rollout metadata. `--no-wait-new` / `send --no-wait` launch asynchronously and print a watch cursor. Watch cursor: inclusive, 1-based (default current end). Async new may print parallel candidates.
 - Wait defaults: 1800s (`--timeout 0` unlimited) and 600s exec silence (`--idle-timeout 0` disables). Wall timeout returns `STATUS: still_running`, exit 2, PID/log and watch command with the process still running. `--kill-on-timeout` explicitly terminates it. Let background commands wake on exit.
 

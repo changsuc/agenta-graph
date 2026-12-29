@@ -33,14 +33,13 @@ Never anchor your judgment on Codex's opening conclusion or defensive report pro
    - Whenever Codex reports numerical comparisons, benchmark tables, or a rejection/No-Go, **read the underlying local CSV/JSON/code diffs directly first** and compute key ratios/differences yourself before reading Codex's narrative report.
    - If the `Intermediate Assistant Timeline` or `Complete User Steering History` reveals a crucial earlier turn or `⚠️ [LONG_SESSION_NOTICE]` reports truncation, run `read_session.py read "<target>" --msg 15-16 --show-tools -m 0` (or `--chunk 2`).
 
-## Step 1.5: Pattern B — Stateless Blind-Review Filter Gate (Selective Isolation)
+## Step 1.5: Pattern B — Risk-Tiered Stateless Blind-Review Filter Gate
 
-Do **not** insert a proxy subagent on every routine Codex turn (job submission, OOM retry, file sync, simple queue checks stay direct for zero extra latency).
-
-**Trigger a fresh stateless blind-review subagent** whenever ANY of these three gates occur:
-1. Codex delivers an **experiment/method comparison conclusion, Go/No-Go verdict, or rejects a candidate approach**;
-2. Codex requests a **major direction pivot or substantial extra compute/reruns**;
-3. Before converging branches into a **Workflow Map `merge` / `milestone` decision node**.
+- **Exempt (0 extra subagent tokens)**: Skip blind review for routine ops/retries, **zero core-library changes** (benchmark-only scripts, report finalization, env/infra work), or whenever the Commander has **already verified raw CSV/JSON/log outputs directly** (`--facts-only` / direct raw inspection without relying on long Codex prose). Spot-check key figures directly instead.
+- **Lightweight Blind Review (fresh stateless `invoke_subagent(TypeName="research")`)**: Trigger whenever ANY of these gates occur:
+  1. **Merging core library, algorithm, numerical, or memory-path code** (guard against hidden bugs or untested edge cases);
+  2. Codex delivers **long persuasive analysis** (experiment/method comparison, Go/No-Go rejection, major compute/pivot proposal) where direct reading risks jargon or over-defensiveness contamination;
+  3. Before converging branches into a **Workflow Map `merge` / `milestone` decision node** when non-trivial code or trade-offs are involved.
 
 ### How to Run the Stateless Blind-Review Filter (Two-Step Data-First + Two-Tier Model Routing)
 - **Model routing (respect scarce Claude quota)**:
