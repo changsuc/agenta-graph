@@ -184,6 +184,34 @@ python3 ~/.gemini/config/skills/drive-codex/scripts/watch_job.py \
 
 Omit `--host` for local jobs. Defaults are a 30-second poll, 1800-second watch deadline (`0` unlimited), three unchanged progress intervals (`--stall-checks 0` disables), three consecutive failed SSH polls, and a 20-second hard probe timeout. Progress files are measured in bytes; when both progress sources are supplied, a change in either resets the stall counter. Batch progress is a shared signal. Slurm progress is checked while any allocation is `RUNNING`, `COMPLETING`, or `STAGE_OUT`. Queued or suspended allocations reset the stall counter when no allocation is active. Exit codes are `0 completed`, `1 failed` (job or probe command failure), `2 timeout`, `3 stalled`, and `4 ssh_error`. Slurm completion is checked through accounting, including array allocations. A PID check reports disappearance only. If both Slurm and PID are supplied, completion requires both to end. Watchdog exits leave the monitored job untouched.
 
+### Per-job log silence
+
+Use `--max-log-idle-sec <seconds>` to wake with `STATUS: stalled` (exit 3) when a running target's log stops changing in size or modification time. The default is 3600 seconds; any finite nonnegative value is accepted, and 0 disables log discovery and stat probes. Log monitoring works independently of `--stall-checks 0` and shared progress checks.
+
+```bash
+# Discover each running Slurm allocation's StdOut automatically.
+python3 ~/.gemini/config/skills/drive-codex/scripts/watch_job.py \
+  --host example-host --slurm 1001 --max-log-idle-sec 600 --log-file watchdog.log
+
+# Override individual array-task logs; the parent mapping covers other tasks.
+python3 ~/.gemini/config/skills/drive-codex/scripts/watch_job.py \
+  --slurm 1001 --job-log 1001:/runs/default.log --job-log 1001_2:/runs/task2.log
+
+# Use explicit log paths for PIDs and external orchestrators.
+python3 ~/.gemini/config/skills/drive-codex/scripts/watch_job.py \
+  --pid 1234 --job-log /runs/worker.log --max-log-idle-sec 300
+python3 ~/.gemini/config/skills/drive-codex/scripts/watch_job.py \
+  --status-cmd 'report-job-status' --job-log worker-a:/runs/a.log \
+  --job-log worker-b:/runs/b.log --max-log-idle-sec 300
+```
+
+- Repeat `--job-log ID:PATH` for multiple targets. The first colon separates the ID from the path, so paths containing colons can use the explicit ID form. A bare path requires one watched target, including one external job if using `--status-cmd`. For Slurm arrays, the exact allocation mapping takes precedence over the parent job mapping. Explicit mappings override automatic discovery.
+- Automatic discovery queries Slurm once per running allocation, batching newly running IDs into one `scontrol` call. Relative `StdOut` paths are resolved against `WorkDir`; empty paths, `/dev/null`, and unexpanded Slurm placeholders such as `%a` are skipped. Failed discovery is recorded in heartbeats and cached until the allocation leaves and re-enters `RUNNING`. PIDs and external jobs require explicit bindings.
+- Only Slurm allocations in `RUNNING`, live PIDs, and external jobs in `running` are checked. Each has an independent timer; one busy array task cannot reset a sibling's timer. Pending, completing, stage-out, and completed allocations leave log tracking. Requeued allocations receive a fresh observation.
+- Logs are probed together using Python 3 on the monitored host (local if `--host` is omitted), with the same host clock used for file modification and job start times. A stale existing log can trigger immediately when resuming a watcher before its usual 1800-second deadline. Slurm's start timestamp and PID start time, when available, cap silence at the current run's age, protecting jobs that append to an old log. A monotonic watcher timer also detects unchanged logs when timestamps are skewed. Newly observed running targets without a start timestamp receive a fresh timer after a queued interval. A missing file accrues idle time from the first running observation without a log; transient stat/SSH errors or unreadable metadata produce heartbeat notes and are retried on later polls.
+- Redirected job output can leave Slurm's automatically discovered stdout quiet while the workload is healthy. The watcher suppresses auto-log silence alerts on the first shared progress observation, while the shared progress signal has changed within the idle limit, or while an active numeric throughput guard is evaluating progress. Use explicit `--job-log ID:PATH` for the actual redirected log when its silence must always trigger an alert, even as another progress signal advances.
+- On a log stall, the watcher leaves the job running and attempts to read the last 4096 bytes and at most ten lines of the log. The full bounded tail is written to heartbeats (`--verbose` or `--log-file`); the final stdout summary includes a single-line `LOG_TAIL:` snippet of at most 350 characters. A missing log or failed tail read still returns exit 3. The default final output remains within 15 lines and 1500 characters.
+
 ## Operational Guardrails
 
 - **No parallel human/agent writes**: Do not send a `drive-codex send` while the user is actively typing or running a manual turn in the exact same Codex Desktop thread.

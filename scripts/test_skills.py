@@ -56,6 +56,7 @@ class OfflineTest(unittest.TestCase):
             self.env.pop(key, None)
         # Every subprocess must find a stub before any real SSH executable.
         self.stub("ssh", "import sys\nsys.exit('Unexpected SSH probe')")
+        self.stub("scontrol", "import sys\nsys.exit('No mock Slurm log')")
 
     def stub(self, name, body):
         path = self.bin / name
@@ -103,7 +104,7 @@ class WatchJobTests(OfflineTest):
         super().setUp()
         self.stub("squeue", '''
             import sys
-            assert sys.argv[1:] == ["-h", "-j", "123", "-o", "%i|%T|%R"]
+            assert sys.argv[1:] == ["-h", "-j", "123", "-o", "%i|%T|%R|%S"]
         ''')
 
     def watch(self, *args, code):
@@ -162,11 +163,17 @@ class WatchJobTests(OfflineTest):
                 if "--log-file" in flags:
                     self.assertTrue(new_log.startswith(old_log))
                     heartbeats = new_log[len(old_log):].splitlines()
-                    self.assertEqual(len(heartbeats), 7)
+                    messages = []
                     for line in heartbeats:
                         timestamp, _, message = line.partition(" ")
                         self.assertIsNotNone(datetime.fromisoformat(timestamp).tzinfo)
-                        self.assertTrue(message.startswith(("SLURM_QUEUE:", "SLURM_STATES:", "PROGRESS:")))
+                        messages.append(message)
+                    unavailable = [message for message in messages if message.startswith("LOG_UNAVAILABLE:")]
+                    self.assertEqual(len(unavailable), 2)
+                    lifecycle = [message for message in messages if not message.startswith("LOG_UNAVAILABLE:")]
+                    self.assertEqual(len(lifecycle), 7)
+                    self.assertTrue(all(message.startswith(("SLURM_QUEUE:", "SLURM_STATES:", "PROGRESS:"))
+                                        for message in lifecycle))
                 else:
                     self.assertEqual(new_log, old_log)
 

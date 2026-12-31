@@ -51,6 +51,8 @@ python3 "$D/watch_job.py" --pid 1234 --pid 5678 --progress-cmd 'wc -l < progress
 
 Watch once per batch; all targets must complete for exit 0, unless `--ready-cmd` returns exit 0 early (`core_ready`, exit 5) to unblock mainline while long-tail jobs keep running. Use `--status-cmd <cmd>` (`<id>|<queued|running|completed|failed>[|<detail>]`) for external orchestrators, `--max-sec-per-step <S>` (numeric or `key=step` `--progress-cmd`, `--warmup-steps`) for slowdown alerts (`slow_throughput`, exit 7), and `--notify-cmd <cmd>` for out-of-band alerts. Failure (1), deadline (2), stall (3), probe/SSH failures (4), or `--budget-hours` (`--state`) escalation (6) wake immediately. Watcher checks accounting/PID exit, leaves jobs untouched, and skips stalls while queued. Defaults: 30s poll, 1800s deadline, 3 unchanged intervals, 3 probe failures, 20s timeout; `--verbose`/`--log-file` log heartbeats, else summary only (<=15 lines, <=1,500 chars).
 
+Per-job log stalls: `--job-log` / `--max-log-idle-sec` (3600s; 0 disables). See advanced.md.
+
 ## Ownership, audit, and closure
 
 - `--commander <id_or_conversation_id>` assigns the owner on new/send/review. Otherwise use the active caller (ANTIGRAVITY_CONVERSATION_ID), falling back to active main for unowned existing nodes. Preserve active ownership.

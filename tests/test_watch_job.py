@@ -4,10 +4,13 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -16,6 +19,11 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills/drive-codex/scripts/watch
 spec = importlib.util.spec_from_file_location("watch_job", SCRIPT)
 watch_job = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watch_job)
+
+SQUEUE = 'squeue -h -j 10 -o "%i|%T|%R|%S"'
+SACCT = "sacct -n -P -j 10 --format=JobIDRaw,State,ExitCode"
+STAT = "python3 -c"
+EPOCH = 1700000000
 
 
 class MockClock:
@@ -45,8 +53,9 @@ class WatchJobTests(unittest.TestCase):
         def popen(argv, **kwargs):
             command = argv[-1]
             self.commands.append((clock.now, argv))
-            self.assertIn(command, sequences, f"Unexpected probe: {argv}")
-            source = sequences[command]
+            key = STAT if command.startswith(STAT + " ") else command
+            self.assertIn(key, sequences, f"Unexpected probe: {argv}")
+            source = sequences[key]
             try:
                 reply = source(clock.now) if callable(source) else next(source)
             except StopIteration:
@@ -83,6 +92,18 @@ class WatchJobTests(unittest.TestCase):
 
     def probe_times(self, command):
         return [when for when, argv in self.commands if argv[-1] == command]
+
+    def stat_requests(self):
+        return [(when, json.loads(shlex.split(argv[-1])[-1]))
+                for when, argv in self.commands if argv[-1].startswith(STAT + " ")]
+
+    def assert_cli_error(self, *flags):
+        with mock.patch.object(sys, "argv", [str(SCRIPT), *map(str, flags)]), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                self.assertRaises(SystemExit) as exc:
+            watch_job.main()
+        self.assertEqual(exc.exception.code, 2)
+        return stderr.getvalue()
 
     def test_external_lifecycle_skips_queued_only_progress(self):
         output = self.run_watch({
@@ -137,8 +158,9 @@ class WatchJobTests(unittest.TestCase):
             with self.subTest(remote=remote):
                 status_flag = ("--status-remote",) if remote else ()
                 output = self.run_watch({
-                    'squeue -h -j 10 -o "%i|%T|%R"': ["10|RUNNING|node", ""],
-                    "sacct -n -P -j 10 --format=JobIDRaw,State,ExitCode": ["10|COMPLETED|0:0"],
+                    SQUEUE: ["10|RUNNING|node", ""],
+                    SACCT: ["10|COMPLETED|0:0"],
+                    'for j in 10; do scontrol -o show job "$j"; done': [(1, "", "job unavailable")],
                     "LC_ALL=C kill -0 20": [(0, "", ""), (0, "", ""), (1, "", "No such process")],
                     "status": ["a|completed\nb|running", "b|running", "b|running", "b|completed"],
                 }, "--host", "example-host", "--slurm", 10, "--pid", 20, "--status-cmd", "status",
@@ -304,6 +326,292 @@ class WatchJobTests(unittest.TestCase):
             self.assertIn("SEC_PER_STEP: 60.0s", output)
             self.assertIn("Summary truncated", output)
             self.assertIn(f"LAST_PROGRESS: {job}=0", log.read_text())
+
+    def test_slurm_auto_log_silence_and_bounded_tail(self):
+        path = "/runs/job log.txt"
+        tail = "\n".join(f"line {i} " + "x" * 300 for i in range(10)) + "\n"
+        command = "tail -c 4096 -- '/runs/job log.txt' | tr '\\r\\0' '\\n ' | tail -n 10"
+        with tempfile.TemporaryDirectory() as directory:
+            heartbeat = Path(directory) / "watch.log"
+            output = self.run_watch({
+                SQUEUE: lambda _: "10|RUNNING|node|Unknown",
+                'for j in 10; do scontrol -o show job "$j"; done': ["JobId=10 WorkDir=/runs StdOut=job log.txt StdErr=other.log"],
+                STAT: lambda now: f"NOW|{EPOCH + now}\n10|1|100|{EPOCH}",
+                command: [tail],
+            }, "--host", "example-host", "--slurm", 10, "--max-log-idle-sec", 60,
+                "--stall-checks", 0, "--log-file", heartbeat, expected=3)
+            self.assertEqual(self.clock.now, 60)
+            self.assertIn("Slurm job 10 log silent for 60.0s", output)
+            snippet = next(line for line in output.splitlines() if line.startswith("LOG_TAIL:"))
+            self.assertLessEqual(len(snippet), 350)
+            self.assertIn("line 0", snippet)
+            for line in tail.splitlines():
+                self.assertIn("LOG_TAIL: " + line, heartbeat.read_text())
+        self.assertEqual(self.probe_times('for j in 10; do scontrol -o show job "$j"; done'), [0])
+        self.assertEqual([when for when, _ in self.stat_requests()], [0, 30, 60])
+        for _, argv in self.commands:
+            self.assertEqual(argv[0], "ssh")
+        self.assertEqual(self.stat_requests()[0][1], [["10", path, "", ""]])
+        self.killpg.assert_not_called()
+
+    def test_slurm_array_tracks_independent_tasks_and_drops_finished_sibling(self):
+        def queue(now):
+            rows = ["10_1|RUNNING|node", "10_2|RUNNING|node"]
+            if now == 0:
+                rows.append("10_3|RUNNING|node")
+            return "\n".join(rows)
+
+        def stats(now):
+            rows = [f"NOW|{EPOCH + now}", f"10_1|1|{now}|{EPOCH + now}", f"10_2|1|8|{EPOCH}"]
+            if now == 0:
+                rows.append(f"10_3|1|8|{EPOCH - 30}")
+            return "\n".join(rows)
+
+        output = self.run_watch({
+            SQUEUE: queue,
+            SACCT: lambda now: "10_1|RUNNING|0:0\n10_2|RUNNING|0:0\n10_3|"
+                                + ("RUNNING" if now == 0 else "COMPLETED") + "|0:0",
+            'for j in 10_1 10_2 10_3; do scontrol -o show job "$j"; done': [
+                "JobId=11 ArrayJobId=10 ArrayTaskId=1 StdOut=/runs/1.log\n"
+                "JobId=12 ArrayJobId=10 ArrayTaskId=2 StdOut=/runs/2.log\n"
+                "JobId=13 ArrayJobId=10 ArrayTaskId=3 StdOut=/runs/3.log"
+            ],
+            STAT: stats,
+            "tail -c 4096 -- /runs/2.log | tr '\\r\\0' '\\n ' | tail -n 10": ["silent task"],
+        }, "--slurm", 10, "--max-log-idle-sec", 60, expected=3)
+        self.assertEqual(self.clock.now, 60)
+        self.assertIn("Slurm job 10_2 log silent", output)
+        self.assertEqual([[r[0] for r in rows] for _, rows in self.stat_requests()],
+                         [["10_1", "10_2", "10_3"], ["10_1", "10_2"], ["10_1", "10_2"]])
+
+    def test_pending_and_requeued_old_log_do_not_count_queued_time(self):
+        start = "2023-11-14T22:14:50"
+
+        def queue(now):
+            if 30 <= now < 90:
+                return "10|PENDING|Resources|N/A"
+            return "10|RUNNING|node|" + (start if now >= 90 else "2023-11-14T22:13:20")
+
+        output = self.run_watch({
+            SQUEUE: queue,
+            'for j in 10; do scontrol -o show job "$j"; done': ["JobId=10 StdOut=/runs/job.log"] * 2,
+            STAT: lambda now: f"NOW|{EPOCH + now}\n10|1|100|{EPOCH - 1000}|{EPOCH + (90 if now >= 90 else 0)}",
+            "tail -c 4096 -- /runs/job.log | tr '\\r\\0' '\\n ' | tail -n 10": ["old log"],
+        }, "--slurm", 10, "--max-log-idle-sec", 60, expected=3)
+        self.assertEqual(self.clock.now, 150)
+        self.assertIn("log silent for 60.0s", output)
+        self.assertEqual(self.probe_times('for j in 10; do scontrol -o show job "$j"; done'), [0, 90])
+        self.assertEqual([when for when, _ in self.stat_requests()], [0, 90, 120, 150])
+        self.assertEqual(self.stat_requests()[1][1][0][2], start)
+
+    def test_reattach_uses_remote_clock_and_default_idle_limit(self):
+        output = self.run_watch({
+            SQUEUE: ["10|RUNNING|node|2023-11-14T00:00:00"],
+            'for j in 10; do scontrol -o show job "$j"; done': ["JobId=10 StdOut=/runs/job.log"],
+            STAT: ["NOW|900000\n10|1|100|896400|890000"],
+            "tail -c 4096 -- /runs/job.log | tr '\\r\\0' '\\n ' | tail -n 10": ["last checkpoint"],
+        }, "--slurm", 10, expected=3)
+        self.assertEqual(self.clock.now, 0)
+        self.assertIn("3600.0s", output)
+        self.assertIn("LOG_TAIL: last checkpoint", output)
+
+    def test_log_idle_disabled_and_nonrunning_slurm_have_no_log_probes(self):
+        self.run_watch({
+            SQUEUE: ["10|RUNNING|node", ""],
+            SACCT: ["10|COMPLETED|0:0"],
+        }, "--slurm", 10, "--job-log", "10:/runs/job.log", "--max-log-idle-sec", 0, expected=0)
+        self.run_watch({
+            SQUEUE: ["10|PENDING|Resources", "10|COMPLETING|node", "10|STAGE_OUT|node", ""],
+            SACCT: ["10|COMPLETED|0:0"],
+        }, "--slurm", 10, "--job-log", "/runs/job.log", "--max-log-idle-sec", 1, expected=0)
+
+    def test_explicit_array_mapping_precedence_and_independent_progress(self):
+        output = self.run_watch({
+            SQUEUE: lambda _: "10_1|RUNNING|node\n10_2|RUNNING|node",
+            SACCT: lambda _: "10_1|RUNNING|0:0\n10_2|RUNNING|0:0",
+            "progress": lambda now: str(now),
+            STAT: lambda now: f"NOW|{EPOCH + now}\n10_1|1|{now}|{EPOCH + now}\n10_2|1|1|{EPOCH}",
+            "tail -c 4096 -- /runs/second:log | tr '\\r\\0' '\\n ' | tail -n 10": ["stalled"],
+        }, "--slurm", 10, "--job-log", "10:/runs/parent.log",
+            "--job-log", "10_2:/runs/second:log", "--progress-cmd", "progress",
+            "--max-log-idle-sec", 30, expected=3)
+        self.assertIn("Slurm job 10_2 log silent", output)
+        self.assertEqual(self.stat_requests()[0][1],
+                         [["10_1", "/runs/parent.log", "", ""], ["10_2", "/runs/second:log", "", ""]])
+
+    def test_explicit_pid_and_external_logs_batched_and_pid_start_caps_idle(self):
+        output = self.run_watch({
+            "LC_ALL=C kill -0 20": lambda _: (0, "", ""),
+            "status": lambda _: "worker|running",
+            STAT: lambda now: f"NOW|{EPOCH + now}\n20|1|1|{EPOCH - 9000}|{EPOCH}\n"
+                              f"worker|1|{now}|{EPOCH + now}",
+            "tail -c 4096 -- /runs/pid.log | tr '\\r\\0' '\\n ' | tail -n 10": ["pid tail"],
+        }, "--pid", 20, "--status-cmd", "status", "--job-log", "20:/runs/pid.log",
+            "--job-log", "worker:/runs/worker.log", "--max-log-idle-sec", 30, expected=3)
+        self.assertEqual(self.clock.now, 30)
+        self.assertIn("PID 20 log silent", output)
+        self.assertEqual(self.stat_requests()[0][1],
+                         [["20", "/runs/pid.log", "", "20"], ["worker", "/runs/worker.log", "", ""]])
+        self.run_watch({
+            "status": ["worker|queued", "worker|running", "worker|running", "worker|running"],
+            STAT: lambda now: f"NOW|{EPOCH + now}\nworker|1|10|{EPOCH - 9000}",
+            "tail -c 4096 -- /runs/worker.log | tr '\\r\\0' '\\n ' | tail -n 10": ["worker tail"],
+        }, "--status-cmd", "status", "--job-log", "/runs/worker.log", "--max-log-idle-sec", 60, expected=3)
+        self.assertEqual(self.clock.now, 90)
+
+    def test_missing_log_and_unavailable_tail_preserve_stalled_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            heartbeat = Path(directory) / "watch.log"
+            output = self.run_watch({
+                "status": lambda _: "worker|running",
+                STAT: lambda now: f"NOW|{EPOCH + now}\nworker|0|0|0",
+            }, "--status-cmd", "status", "--job-log", "worker:/runs/missing.log",
+                "--max-log-idle-sec", 60, "--log-file", heartbeat, expected=3)
+            self.assertEqual(self.clock.now, 60)
+            self.assertIn("log file missing", output)
+            self.assertIn("missing=30.0s", heartbeat.read_text())
+            self.assertIn("LOG_TAIL: (log missing)", output)
+        for failure in ((1, "", "permission denied"), (0, "", "tail: file disappeared"),
+                        (255, "", "connection lost"), subprocess.TimeoutExpired("tail", 20)):
+            with self.subTest(failure=failure):
+                output = self.run_watch({
+                    "status": ["worker|running"],
+                    STAT: [f"NOW|{EPOCH}\nworker|1|1|{EPOCH - 60}"],
+                    "tail -c 4096 -- /runs/worker.log | tr '\\r\\0' '\\n ' | tail -n 10": [failure],
+                }, "--host", "example-host", "--status-cmd", "status", "--job-log", "worker:/runs/worker.log",
+                    "--max-log-idle-sec", 60, expected=3)
+                self.assertIn("LOG_TAIL: (unavailable)", output)
+                self.assertEqual(self.clock.now, 0)
+        output = self.run_watch({
+            "status": ["worker|running"],
+            STAT: [f"NOW|{EPOCH}\nworker|1|1|{EPOCH - 60}"],
+            "tail -c 4096 -- /runs/worker.log | tr '\\r\\0' '\\n ' | tail -n 10": [
+                subprocess.TimeoutExpired("tail", 10)],
+        }, "--status-cmd", "status", "--job-log", "worker:/runs/worker.log",
+            "--max-log-idle-sec", 60, "--timeout", 10, expected=3)
+        self.assertIn("LOG_TAIL: (unavailable)", output)
+
+    def test_explicit_log_stall_detected_even_if_progress_probe_fails(self):
+        output = self.run_watch({
+            "status": ["worker|running"],
+            "progress": [(1, "", "progress temporarily unavailable")],
+            STAT: [f"NOW|{EPOCH}\nworker|1|1|{EPOCH - 60}"],
+            "tail -c 4096 -- /runs/worker.log | tr '\\r\\0' '\\n ' | tail -n 10": ["last line"],
+        }, "--status-cmd", "status", "--job-log", "worker:/runs/worker.log",
+            "--progress-cmd", "progress", "--max-log-idle-sec", 60, expected=3)
+        self.assertIn("worker log silent", output)
+        self.assertIn("LOG_TAIL: last line", output)
+
+    def test_transient_stat_failures_and_future_mtime_use_monotonic_timer(self):
+        output = self.run_watch({
+            "status": lambda _: "worker|running",
+            STAT: [f"NOW|{EPOCH}\nworker|1|1|{EPOCH + 1000}", (255, "", "connection lost"),
+                   f"NOW|{EPOCH + 60}\nworker|1|1|{EPOCH + 1000}"],
+            "tail -c 4096 -- /runs/worker.log | tr '\\r\\0' '\\n ' | tail -n 10": ["last line"],
+        }, "--host", "example-host", "--status-cmd", "status", "--job-log", "worker:/runs/worker.log",
+            "--max-log-idle-sec", 60, expected=3)
+        self.assertEqual(self.clock.now, 60)
+        self.assertIn("log silent for 60.0s", output)
+
+    def test_size_or_mtime_change_resets_monotonic_idle(self):
+        output = self.run_watch({
+            "status": lambda _: "worker|running",
+            STAT: [f"NOW|{EPOCH + now}\nworker|1|{size}|{mtime}"
+                   for now, size, mtime in [(0, 1, EPOCH + 1000), (30, 2, EPOCH + 1000),
+                                            (60, 2, EPOCH + 2000), (90, 2, EPOCH + 2000),
+                                            (120, 2, EPOCH + 2000)]],
+            "tail -c 4096 -- /runs/worker.log | tr '\\r\\0' '\\n ' | tail -n 10": ["last line"],
+        }, "--status-cmd", "status", "--job-log", "worker:/runs/worker.log",
+            "--max-log-idle-sec", 60, expected=3)
+        self.assertEqual(self.clock.now, 120)
+        self.assertIn("60.0s", output)
+
+    def test_unavailable_auto_discovery_is_cached_and_skips_invalid_paths(self):
+        for result in ((1, "", "job disappeared"), (255, "", "ssh lost"),
+                       "JobId=10 StdOut=/dev/null", "JobId=10 WorkDir=/runs StdOut=%j.log",
+                       "JobId=10 StdOut=", "JobId=10 WorkDir=/runs StdOut=(null)",
+                       "JobId=10 StdOut=relative.log"):
+            with self.subTest(result=result):
+                self.run_watch({
+                    SQUEUE: ["10|RUNNING|node", "10|RUNNING|node", ""],
+                    SACCT: ["10|COMPLETED|0:0"],
+                    'for j in 10; do scontrol -o show job "$j"; done': [result],
+                }, "--host", "example-host", "--slurm", 10, "--max-log-idle-sec", 1, expected=0)
+                self.assertEqual(self.probe_times('for j in 10; do scontrol -o show job "$j"; done'), [0])
+                self.assertEqual(self.stat_requests(), [])
+
+    def test_auto_log_suppressed_while_progress_advances_then_stalls(self):
+        for progress_flags, progress_command in (
+                (("--progress-cmd", "progress"), "progress"),
+                (("--progress-file", "/runs/progress"),
+                 "if [ -e /runs/progress ]; then wc -c < /runs/progress; else echo 0; fi")):
+            with self.subTest(progress_flags=progress_flags):
+                output = self.run_watch({
+                    SQUEUE: lambda _: "10|RUNNING|node",
+                    'for j in 10; do scontrol -o show job "$j"; done': ["JobId=10 StdOut=/runs/job.log"],
+                    STAT: lambda now: f"NOW|{EPOCH + now}\n10|1|1|{EPOCH - 1000}",
+                    progress_command: ["1", "2", "3", "3", "3"],
+                    "tail -c 4096 -- /runs/job.log | tr '\\r\\0' '\\n ' | tail -n 10": ["old stdout"],
+                }, "--slurm", 10, "--max-log-idle-sec", 60, "--stall-checks", 0,
+                    *progress_flags, expected=3)
+                self.assertEqual(self.clock.now, 120)
+                self.assertIn("Slurm job 10 log silent", output)
+
+    def test_auto_log_suppressed_by_active_throughput_guard(self):
+        self.run_watch({
+            SQUEUE: ["10|RUNNING|node"] * 3 + [""],
+            SACCT: ["10|COMPLETED|0:0"],
+            'for j in 10; do scontrol -o show job "$j"; done': ["JobId=10 StdOut=/runs/job.log"],
+            STAT: lambda now: f"NOW|{EPOCH + now}\n10|1|1|{EPOCH - 1000}",
+            "progress": ["0", "0", "0"],
+        }, "--slurm", 10, "--max-log-idle-sec", 10, "--progress-cmd", "progress",
+            "--max-sec-per-step", 150, expected=0)
+        self.assertEqual(self.clock.now, 90)
+
+    def test_log_cli_validation(self):
+        for limit in ("-1", "nan", "inf", "-inf"):
+            with self.subTest(limit=limit):
+                self.assertIn("--max-log-idle-sec", self.assert_cli_error(
+                    "--pid", 20, "--max-log-idle-sec=" + limit))
+        self.assertIn("single target", self.assert_cli_error("--pid", "20,21", "--job-log", "worker.log"))
+        self.assertIn("single target", self.assert_cli_error("--pid", 20, "--status-cmd", "status",
+                                                            "--job-log", "worker.log"))
+        for mapping in ("", ":worker.log", "worker:"):
+            self.assertIn("--job-log", self.assert_cli_error("--pid", 20, "--job-log", mapping))
+        with mock.patch.object(watch_job, "probe",
+                               return_value=subprocess.CompletedProcess([], 0, "a|running\nb|running", "")):
+            self.assertIn("single target", self.assert_cli_error("--status-cmd", "status",
+                                                                "--job-log", "worker.log"))
+
+    def test_truncation_with_tiny_allowances(self):
+        for allowance in range(-1, 4):
+            self.assertLessEqual(len(watch_job.truncate("abcdefghij", allowance)), max(0, allowance))
+
+    def test_portable_stat_and_tail_commands_with_real_files(self):
+        args = SimpleNamespace(host=None, deadline=None, ssh_timeout=20)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "log with 'quotes' and spaces"
+            data = b"x" * 5000 + b"\n" + b"old\n" * 10 + b"last\rline\0end\n"
+            path.write_bytes(data)
+            os.utime(path, (EPOCH, EPOCH))
+            # Supply portable ps output without depending on access to the host process table.
+            ps = Path(directory) / "ps"
+            ps.write_text("#!/bin/sh\necho '20 Tue Nov 14 22:13:20 2023'\n")
+            ps.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"], "TZ": "UTC"}):
+                _, stats = watch_job.log_stats(args, [
+                    ["10", str(path), "1970-01-01T00:01:00+00:00", ""],
+                    ["missing", str(path) + ".missing", "", ""],
+                    ["pid", str(path), "", "20"],
+                ], self.fail)
+            self.assertEqual(stats["10"], (True, len(data), EPOCH, 60.0))
+            self.assertEqual(stats["missing"], (False, 0, 0, None))
+            self.assertEqual(stats["pid"][3], EPOCH)
+            heartbeats = []
+            snippet = watch_job.LogSilenceGuard(args).tail(str(path), heartbeats.append)
+            self.assertEqual(len(heartbeats), 10)
+            self.assertTrue(snippet.endswith("last line end"))
+            self.assertNotIn("x" * 100, snippet)
 
 
 if __name__ == "__main__":
