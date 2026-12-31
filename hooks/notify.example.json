@@ -9,6 +9,20 @@
   },
   "feishu": {
     "enabled": false,
+    "mode": "app",
+    "domain": "feishu",
+    "app_id": "",
+    "app_secret": "",
+    "default_chat_id": "",
+    "allowed_open_ids": [],
+    "auto_start_bridge": true,
+    "notify_events": {
+      "question": true,
+      "error": true,
+      "turn_done": true,
+      "codex_worker": false
+    },
+    "bindings": {},
     "webhook_url": "",
     "secret": ""
   }

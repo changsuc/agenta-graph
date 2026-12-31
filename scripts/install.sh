@@ -36,8 +36,7 @@ done
 
 SKILLS=(read-codex-session read-agy-session audit-codex drive-codex drive-agy workflow-graph project-workspace-setup)
 CODEX_SKILLS=(audit-agy project-workspace-setup)
-HOOK_SRC="$REPO_ROOT/hooks/notify_user.py"
-HOOK_DST="$GEMINI_CONFIG/hooks/notify_user.py"
+HOOKS=(notify_user.py feishu_client.py feishu_bridge.py)
 
 resolve_path() {
   python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
@@ -62,9 +61,13 @@ for skill in "${SKILLS[@]}"; do
     conflicts+=("skill:$skill|$src|$dst")
   fi
 done
-if [[ -e "$HOOK_DST" || -L "$HOOK_DST" ]] && ! is_same_target "$HOOK_SRC" "$HOOK_DST"; then
-  conflicts+=("hook:notify_user.py|$HOOK_SRC|$HOOK_DST")
-fi
+for hook in "${HOOKS[@]}"; do
+  src="$REPO_ROOT/hooks/$hook"
+  dst="$GEMINI_CONFIG/hooks/$hook"
+  if [[ -e "$dst" || -L "$dst" ]] && ! is_same_target "$src" "$dst"; then
+    conflicts+=("hook:$hook|$src|$dst")
+  fi
+done
 for cskill in "${CODEX_SKILLS[@]}"; do
   src="$REPO_ROOT/codex-skills/$cskill"
   dst="$CODEX_CONFIG/skills/$cskill"
@@ -139,13 +142,15 @@ for cskill in "${CODEX_SKILLS[@]}"; do
   install_item "codex-skills" "$cskill" "$REPO_ROOT/codex-skills/$cskill" "$CODEX_CONFIG/skills/$cskill"
 done
 
-chmod +x "$HOOK_SRC"
-install_item "hooks" "notify_user.py" "$HOOK_SRC" "$HOOK_DST"
+for hook in "${HOOKS[@]}"; do
+  install_item "hooks" "$hook" "$REPO_ROOT/hooks/$hook" "$GEMINI_CONFIG/hooks/$hook"
+done
 
 if [[ ! -f "$GEMINI_CONFIG/notify.json" ]]; then
-  cp "$REPO_ROOT/hooks/notify.example.json" "$GEMINI_CONFIG/notify.json"
+  (umask 077; cp "$REPO_ROOT/hooks/notify.example.json" "$GEMINI_CONFIG/notify.json")
   echo "  config: created $GEMINI_CONFIG/notify.json from example"
 fi
+chmod 600 "$GEMINI_CONFIG/notify.json"
 
 if [[ "$SKIP_EXTENSION" -eq 1 ]]; then
   echo "==> Done (--skip-extension set)."

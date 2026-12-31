@@ -95,7 +95,54 @@
         <input id="set-notify-min-sec" type="number" min="0" max="3600" step="5" value="20">
       </label>
       <label class="settings-check"><input id="set-notify-macos" type="checkbox"><span>macOS 系统通知</span></label>
-      <label class="settings-check"><input id="set-notify-feishu" type="checkbox"><span>飞书 Webhook 通知 <span id="set-notify-feishu-hint" class="settings-inline-hint"></span></span></label>
+    </div>
+    <div class="settings-group" id="feishu-settings">
+      <div class="settings-group-title">飞书通知 <span id="set-notify-feishu-hint" class="settings-inline-hint"></span></div>
+      <fieldset id="feishu-config-fields" class="feishu-fields">
+        <label class="settings-check"><input id="set-notify-feishu" type="checkbox"><span>启用飞书通知</span></label>
+        <label class="feishu-field"><span>Mode</span><select id="set-feishu-mode">
+          <option value="app">App Long-Connection</option><option value="webhook">Webhook</option>
+        </select></label>
+        <div id="feishu-app-fields" class="feishu-fields">
+          <label class="feishu-field"><span>Domain</span><select id="set-feishu-domain">
+            <option value="feishu">Feishu</option><option value="lark">Lark</option>
+          </select></label>
+          <label class="feishu-field"><span>App ID</span><input id="set-feishu-app-id" type="text" autocomplete="off" spellcheck="false"></label>
+          <label class="feishu-field"><span>App Secret</span><input id="set-feishu-app-secret" type="password" autocomplete="new-password"></label>
+          <label class="settings-check"><input id="clear-feishu-app-secret" type="checkbox"><span>清除已保存的 App Secret</span></label>
+          <label class="feishu-field"><span>推送目标会话 ID (chat_id)</span><input id="set-feishu-chat-id" type="text" placeholder="oc_...（群或单聊 chat_id）" autocomplete="off" spellcheck="false"></label>
+          <label class="feishu-field"><span>允许回复的用户白名单 (open_id)</span><input id="set-feishu-open-ids" type="text" placeholder="ou_...（你的个人 open_id，逗号分隔）" autocomplete="off" spellcheck="false"></label>
+          <label class="settings-check"><input id="set-feishu-auto-start" type="checkbox"><span>自动启动 Bridge</span></label>
+        </div>
+        <div id="feishu-webhook-fields" class="feishu-fields" hidden>
+          <label class="feishu-field"><span>Webhook URL</span><input id="set-feishu-webhook-url" type="password" autocomplete="new-password"></label>
+          <label class="settings-check"><input id="clear-feishu-webhook-url" type="checkbox"><span>清除已保存的 Webhook URL</span></label>
+          <label class="feishu-field"><span>Webhook Secret</span><input id="set-feishu-webhook-secret" type="password" autocomplete="new-password"></label>
+          <label class="settings-check"><input id="clear-feishu-webhook-secret" type="checkbox"><span>清除已保存的 Webhook Secret</span></label>
+        </div>
+        <div class="feishu-events" role="group" aria-label="飞书通知事件">
+          <label class="settings-check"><input id="set-feishu-event-question" type="checkbox"><span>等待回复/提问</span></label>
+          <label class="settings-check"><input id="set-feishu-event-error" type="checkbox"><span>异常中断</span></label>
+          <label class="settings-check"><input id="set-feishu-event-turn-done" type="checkbox"><span>长回合完成</span></label>
+          <label class="settings-check"><input id="set-feishu-event-codex-worker" type="checkbox"><span>Codex 子会话</span></label>
+        </div>
+      </fieldset>
+      <div class="feishu-bridge-bar">
+        <div class="feishu-bridge-heading">
+          <span id="feishu-bridge-dot" class="bridge-dot" aria-hidden="true"></span>
+          <span id="feishu-bridge-status" role="status">Bridge · Checking…</span>
+          <button id="feishu-bridge-refresh" class="plain" type="button" title="Refresh bridge status">↻</button>
+        </div>
+        <div id="feishu-bridge-error" class="settings-hint" hidden></div>
+        <div class="feishu-actions">
+          <button id="feishu-bridge-toggle" class="secondary" type="button">Start</button>
+          <button id="feishu-bridge-restart" class="plain" type="button" hidden>Restart</button>
+          <button id="feishu-bridge-install" class="secondary" type="button" hidden>Install SDK</button>
+          <button id="feishu-test" class="secondary" type="button">Send Test</button>
+          <button id="feishu-save" class="feishu-primary" type="button">Save Feishu</button>
+        </div>
+        <div id="feishu-action-result" class="settings-hint" role="status" hidden></div>
+      </div>
     </div>
     <div class="settings-footer">
       <button id="settings-open-notify" class="plain" type="button">打开 notify.json</button>

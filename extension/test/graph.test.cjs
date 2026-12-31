@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
-const { mkdtemp, mkdir, writeFile, readFile, appendFile, readdir, rm } = require("node:fs/promises");
+const { mkdtemp, mkdir, writeFile, readFile, appendFile, readdir, rm, stat, symlink } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { delimiter, dirname, join, resolve } = require("node:path");
 const { test } = require("node:test");
@@ -10,7 +10,8 @@ const { layoutProject } = require("../out/layout");
 const { displayTitle, firstSentence } = require("../out/model");
 const { readAgyTranscript, readRollout } = require("../out/telemetry");
 const { bindWorkflow, enrichCommanders, findWorkflowNodeLine, inferWorkflow, layoutWorkflow, readWorkflow, resolveGraphFocus } = require("../out/workflow");
-const { deliverExternalNotification, detectSessionTransitions, notifySettingsView, readNotifyConfig, sessionStatuses, setNotifyEnabled, unreadKey, updateNotifyConfig } = require("../out/notify");
+const { deliverExternalNotification, detectSessionTransitions, notifySettingsView, readNotifyConfig, resolveCommanderFeishuState, sendFeishuTestNotification, sessionStatuses, setNotifyEnabled, unreadKey, updateFeishuBinding, updateNotifyConfig } = require("../out/notify");
+const { FeishuBridgeManager } = require("../out/feishuBridge");
 const { closeManagedProject, normalizeManagedProjects, openManagedProject, resolveActiveRoots } = require("../out/projects");
 const { defaultUiSettings, mergeUiSettings, normalizeUiSettings } = require("../out/settings");
 const { addTodo, deleteTodo, readTodos, sortTodos, toggleTodoDone, updateTodo } = require("../out/todo");
@@ -1289,7 +1290,13 @@ test("changes only the global notification switch, creates defaults, and preserv
   setNotifyEnabled(false, missing);
   assert.deepEqual(JSON.parse(await readFile(missing, "utf8")), {
     enabled: false, min_turn_seconds: 20, notify_on_question: true,
-    macos: { enabled: true, sound: "Glass" }, feishu: { enabled: false, webhook_url: "", secret: "" },
+    macos: { enabled: true, sound: "Glass", activate_bundle_id: "com.microsoft.VSCode" },
+    feishu: {
+      enabled: false, mode: "app", domain: "feishu", app_id: "", app_secret: "", default_chat_id: "",
+      allowed_open_ids: [], auto_start_bridge: true,
+      notify_events: { question: true, error: true, turn_done: true, codex_worker: false },
+      bindings: {}, webhook_url: "", secret: "",
+    },
   });
   await writeFile(file, "{ malformed");
   assert.throws(() => setNotifyEnabled(false, file), SyntaxError);
@@ -1306,11 +1313,11 @@ test("passes notification fields to the optional Python hook as literal argument
     "from pathlib import Path",
     "p = ArgumentParser()",
     "p.add_argument('--deliver', action='store_true')",
-    "for key in ('title', 'subtitle', 'body'): p.add_argument('--' + key)",
+    "for key in ('title', 'subtitle', 'body', 'event-type', 'project', 'conversation-id'): p.add_argument('--' + key)",
     "Path(__file__).with_suffix('.json').write_text(json.dumps(vars(p.parse_args())))",
   ].join("\n"));
   const event = {
-    projectLabel: "Demo", title: "-Review", nextStatus: "aborted", durationMs: 2000,
+    root: "/project with spaces", threadId: "-thread", projectLabel: "Demo", title: "-Review", nextStatus: "aborted", durationMs: 2000,
     summary: '--literal "quotes"; $(echo text)\nSecond line',
   };
   await deliverExternalNotification(event, join(dir, "missing.py"));
@@ -1318,7 +1325,10 @@ test("passes notification fields to the optional Python hook as literal argument
   assert.deepEqual(JSON.parse(await readFile(join(dir, "notify stub.json"), "utf8")), {
     deliver: true, title: "Codex interrupted · Demo", subtitle: "-Review (2s)",
     body: '--literal "quotes"; $(echo text) Second line',
+    event_type: "error", project: "/project with spaces", conversation_id: "-thread",
   });
+  await deliverExternalNotification({ ...event, nextStatus: "done" }, hook);
+  assert.equal(JSON.parse(await readFile(join(dir, "notify stub.json"), "utf8")).event_type, "codex_worker");
 });
 
 test("round-trips project todos with priority sorting, workflow node linkage, and toggle/delete", async () => {
@@ -1451,7 +1461,7 @@ test("reads and enriches commander mini-tree from workflow.json and renders star
     assert.equal(activeMain.turnCount, 2);
     assert.ok(activeMain.updatedAt > 0);
 
-    const { renderWorkflow } = await import("../media/workflow.js");
+    const { renderWorkflow } = await mediaModule("workflow.js");
     const makeEl = (tag, className = "", text = "") => {
       const el = {
         tag, className, textContent: String(text), children: [], attributes: {}, dataset: {}, style: {},
@@ -1648,7 +1658,7 @@ test("reads Agy transcripts natively, binds Agy workflow nodes, and counts upper
   assert.equal(project.workflow.commanders[0].turnCount, 2);
 
   // Verify single-letter provider badges: C (Claude), G (Gemini), O (OpenAI/Codex/GPT)
-  const { providerBadgeInfo } = await import("../media/workflow.js");
+  const { providerBadgeInfo } = await mediaModule("workflow.js");
   assert.equal(providerBadgeInfo({ agent: "agy", model: "claude-opus-5-5-medium" }).label, "C");
   assert.equal(providerBadgeInfo({ agent: "agy", model: "claude-sonnet-5-5-high" }).family, "claude");
   assert.equal(providerBadgeInfo({ agent: "agy", model: "gemini-4-neon-medium" }).label, "G");
@@ -1704,7 +1714,7 @@ test("parses auxiliary blind-audit reviews on workflow nodes without adding stan
   assert.equal(wf.nodes[0].reviews[0].sessionId, "subagent-audit-1");
   assert.equal(warnings.length, 1);
 
-  const { auditBadgeInfo } = await import("../media/workflow.js");
+  const { auditBadgeInfo } = await mediaModule("workflow.js");
   const badge = auditBadgeInfo(wf.nodes[0].reviews);
   assert.equal(badge.verdict, "caution");
   assert.equal(badge.label, "! caution");
@@ -1781,6 +1791,17 @@ test("normalizes UI settings, filters workflow badges/sections by settings, and 
     macosEnabled: false,
     feishuEnabled: true,
     feishuConfigured: true,
+    feishuMode: "webhook",
+    feishuDomain: "feishu",
+    feishuAppId: "",
+    feishuHasAppSecret: false,
+    feishuDefaultChatId: "",
+    feishuAllowedOpenIds: [],
+    feishuAutoStartBridge: true,
+    feishuNotifyEvents: { question: true, error: true, turnDone: true, codexWorker: false },
+    feishuWebhookConfigured: true,
+    feishuHasWebhookSecret: true,
+    feishuBindings: {},
   });
   assert.equal("webhook_url" in view, false);
   assert.equal("secret" in view, false);
@@ -1852,7 +1873,7 @@ test("reads spinoffs/origin from workflow.json and renders outward arrow, inline
   const childLayout = layoutWorkflow(childWf);
   assert.ok(parentLayout.width > childLayout.width, "spinoff layout should reserve right gutter for outward arrow");
 
-  const { renderWorkflow } = await import("../media/workflow.js");
+  const { renderWorkflow } = await mediaModule("workflow.js");
   const makeEl = (tag, className = "", text = "") => {
     const listeners = {};
     const el = {
@@ -1922,4 +1943,261 @@ test("reads spinoffs/origin from workflow.json and renders outward arrow, inline
   assert.equal(jumpedOrigins.length, 1);
   assert.equal(jumpedOrigins[0].project, resolve(parentRoot));
   assert.equal(jumpedOrigins[0].nodeId, "m8-1");
+});
+
+test("patches Feishu app and webhook settings atomically without exposing credentials", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-feishu-config-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "notify.json");
+  await writeFile(file, JSON.stringify({
+    future: { keep: true },
+    feishu: {
+      enabled: false, webhook_url: "https://example.invalid/private-hook", secret: "old-webhook-secret",
+      notify_events: { future_event: true }, future_field: "keep",
+    },
+  }), { mode: 0o644 });
+  const legacy = notifySettingsView(readNotifyConfig(file));
+  assert.equal(legacy.feishuMode, "webhook");
+  assert.equal(legacy.feishuConfigured, true);
+
+  const configured = updateNotifyConfig({
+    feishuEnabled: true,
+    feishuMode: "app",
+    feishuDomain: "lark",
+    feishuAppId: " cli_example ",
+    feishuAppSecret: "app-private-secret",
+    feishuDefaultChatId: " oc_default ",
+    feishuAllowedOpenIds: [" ou_one ", "ou_two", "ou_one", ""],
+    feishuAutoStartBridge: false,
+    feishuNotifyEvents: { question: false, error: true, turnDone: false, codexWorker: true },
+  }, file);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const view = notifySettingsView(configured);
+  assert.deepEqual(view.feishuNotifyEvents, { question: false, error: true, turnDone: false, codexWorker: true });
+  assert.deepEqual(view.feishuAllowedOpenIds, ["ou_one", "ou_two"]);
+  assert.equal(view.feishuAppId, "cli_example");
+  assert.equal(view.feishuDomain, "lark");
+  assert.equal(view.feishuDefaultChatId, "oc_default");
+  assert.equal(view.feishuAutoStartBridge, false);
+  assert.equal(view.feishuHasAppSecret, true);
+  assert.equal(view.feishuConfigured, true);
+  assert.equal(view.feishuWebhookConfigured, true);
+  assert.equal(view.feishuHasWebhookSecret, true);
+  const serialized = JSON.stringify(view);
+  for (const secret of ["app-private-secret", "old-webhook-secret", "private-hook", "app_secret", "webhook_url"]) {
+    assert.equal(serialized.includes(secret), false);
+  }
+  assert.equal(configured.raw.feishu.notify_events.future_event, true);
+  assert.equal(configured.raw.feishu.future_field, "keep");
+  assert.deepEqual(configured.raw.future, { keep: true });
+  assert.equal(configured.raw.feishu.default_chat_id, "oc_default");
+
+  let updated = updateNotifyConfig({
+    feishuAppSecret: "  ", feishuWebhookSecret: "", feishuNotifyEvents: { error: false },
+  }, file);
+  assert.equal(updated.raw.feishu.app_secret, "app-private-secret");
+  assert.equal(updated.raw.feishu.secret, "old-webhook-secret");
+  assert.deepEqual(notifySettingsView(updated).feishuNotifyEvents, {
+    question: false, error: false, turnDone: false, codexWorker: true,
+  });
+  updated = updateNotifyConfig({ feishuClearAppSecret: true }, file);
+  assert.equal(notifySettingsView(updated).feishuHasAppSecret, false);
+  assert.equal(notifySettingsView(updated).feishuConfigured, false);
+  updated = updateNotifyConfig({
+    feishuMode: "webhook", feishuWebhookUrl: "https://example.invalid/new-hook", feishuWebhookSecret: "new-secret",
+  }, file);
+  assert.equal(notifySettingsView(updated).feishuConfigured, true);
+  assert.equal(updated.raw.feishu.secret, "new-secret");
+  assert.equal(updated.raw.feishu.app_id, "cli_example");
+  updated = updateNotifyConfig({ feishuClearWebhookSecret: true, feishuWebhookUrl: "" }, file);
+  assert.equal(notifySettingsView(updated).feishuHasWebhookSecret, false);
+  assert.equal(notifySettingsView(updated).feishuWebhookConfigured, false);
+  assert.equal(notifySettingsView(updated).feishuConfigured, false);
+  assert.deepEqual(await readdir(dir), ["notify.json"]);
+});
+
+test("resolves Feishu bindings in conversation, project and global order including empty inheritance and muting", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-feishu-bindings-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "notify.json");
+  const projectRoot = "/test/project";
+  const conversationId = "conv-example";
+  const scopeKey = "conversation:" + conversationId;
+  const projectKey = "project:" + projectRoot;
+  const state = () => resolveCommanderFeishuState(readNotifyConfig(file), projectRoot, conversationId);
+
+  assert.equal(state().source, "unconfigured");
+  updateNotifyConfig({
+    feishuEnabled: true, feishuMode: "app", feishuAppId: "cli_app", feishuAppSecret: "fixture-app-secret",
+    feishuDefaultChatId: "oc_global",
+  }, file);
+  assert.deepEqual(state(), {
+    scopeKey, ownBinding: undefined, projectBinding: undefined, effectiveEnabled: true,
+    effectiveChatId: "oc_global", source: "global",
+  });
+  updateFeishuBinding(projectKey, { enabled: true, chatId: "oc_project", label: "Project" }, file);
+  assert.equal(state().source, "project");
+  assert.equal(state().effectiveChatId, "oc_project");
+  updateFeishuBinding(scopeKey, { enabled: true, chatId: " ou_commander ", label: "Commander" }, file);
+  assert.deepEqual(state(), {
+    scopeKey, ownBinding: { enabled: true, chatId: "ou_commander", label: "Commander" },
+    projectBinding: { enabled: true, chatId: "oc_project", label: "Project" },
+    effectiveEnabled: true, effectiveChatId: "ou_commander", source: "commander",
+  });
+  assert.deepEqual(readNotifyConfig(file).raw.feishu.bindings[scopeKey], {
+    enabled: true, chat_id: "ou_commander", label: "Commander",
+  });
+  updateFeishuBinding(scopeKey, { enabled: false }, file);
+  assert.equal(state().source, "muted");
+  assert.equal(state().effectiveEnabled, false);
+  assert.equal(state().effectiveChatId, "");
+  assert.equal(state().ownBinding.chatId, "ou_commander");
+
+  updateFeishuBinding(scopeKey, { enabled: true, chatId: "" }, file);
+  assert.equal(state().source, "project");
+  assert.equal(state().effectiveChatId, "oc_project");
+  updateFeishuBinding(projectKey, { enabled: false }, file);
+  assert.equal(state().source, "muted");
+  assert.equal(state().effectiveEnabled, false);
+  updateFeishuBinding(scopeKey, { chatId: "ou_override" }, file);
+  assert.equal(state().source, "commander");
+  assert.equal(state().effectiveEnabled, true);
+  updateFeishuBinding(scopeKey, null, file);
+  assert.equal(state().ownBinding, undefined);
+  assert.equal(state().source, "muted");
+  updateFeishuBinding(projectKey, null, file);
+  assert.equal(state().source, "global");
+  updateNotifyConfig({ enabled: false }, file);
+  assert.equal(state().source, "muted");
+  assert.equal(state().effectiveEnabled, false);
+  updateNotifyConfig({ enabled: true, feishuDefaultChatId: "" }, file);
+  assert.equal(state().source, "unconfigured");
+  updateFeishuBinding(scopeKey, { chatId: "ou_only" }, file);
+  assert.equal(state().effectiveEnabled, true);
+  assert.equal(notifySettingsView(readNotifyConfig(file)).feishuConfigured, false);
+  updateNotifyConfig({ feishuMode: "webhook", feishuWebhookUrl: "https://example.invalid/test" }, file);
+  updateFeishuBinding(scopeKey, null, file);
+  assert.equal(state().effectiveEnabled, true);
+  assert.equal(state().source, "global");
+  assert.throws(() => updateFeishuBinding("__proto__", {}, file), /Invalid Feishu binding scope/);
+  assert.deepEqual(notifySettingsView(readNotifyConfig(file)).feishuBindings, {});
+});
+
+test("runs scoped Feishu tests and parses success, nonzero JSON errors and missing hooks", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-feishu-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hook = join(dir, "feishu test.py");
+  await writeFile(hook, [
+    "from argparse import ArgumentParser",
+    "import json, sys",
+    "p = ArgumentParser()",
+    "p.add_argument('--test-feishu', action='store_true')",
+    "for key in ('project', 'conversation-id', 'chat-id'): p.add_argument('--' + key)",
+    "args = p.parse_args()",
+    "if not args.test_feishu: sys.exit(2)",
+    "if args.chat_id == 'fail':",
+    "    print(json.dumps({'ok': False, 'error': 'test rejected'}))",
+    "    sys.exit(1)",
+    "print(json.dumps({'ok': True, 'message_id': '|'.join([args.project or '', args.conversation_id or '', args.chat_id or ''])}))",
+  ].join("\n"));
+  assert.deepEqual(await sendFeishuTestNotification({
+    projectRoot: "/a project", conversationId: "-conversation", chatId: "oc_test",
+  }, hook), { ok: true, messageId: "/a project|-conversation|oc_test" });
+  assert.deepEqual(await sendFeishuTestNotification({ chatId: "fail" }, hook), { ok: false, error: "test rejected" });
+  assert.equal((await sendFeishuTestNotification({}, join(dir, "missing.py"))).ok, false);
+  await writeFile(hook, "print('invalid json')");
+  assert.equal((await sendFeishuTestNotification({}, hook)).ok, false);
+});
+
+async function bridgeFixture(t) {
+  const home = await mkdtemp(join(tmpdir(), "agy-feishu-bridge-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const configDir = join(home, ".gemini", "config");
+  const configPath = join(configDir, "notify.json");
+  const runtimeDir = join(home, ".gemini", "antigravity-cli");
+  const statusPath = join(runtimeDir, "feishu_bridge_status.json");
+  const python = join(configDir, "feishu-venv", "bin", "python");
+  const script = join(configDir, "hooks", "feishu_bridge.py");
+  await Promise.all([mkdir(runtimeDir, { recursive: true }), mkdir(dirname(python), { recursive: true }), mkdir(dirname(script), { recursive: true })]);
+  return { home, configPath, statusPath, python, script, manager: new FeishuBridgeManager(home) };
+}
+
+test("parses bridge status, verifies live PIDs, and distinguishes missing dependencies and configuration", async t => {
+  const { manager, configPath, statusPath, python, script } = await bridgeFixture(t);
+  assert.deepEqual(manager.getBridgeStatus(), {
+    state: "not_configured", pid: undefined, depsInstalled: false, scriptInstalled: false,
+    updatedAt: undefined, lastError: undefined, messagesHandled: undefined,
+  });
+  updateNotifyConfig({ feishuEnabled: true, feishuAppId: "cli_bridge", feishuAppSecret: "bridge-app-secret" }, configPath);
+  assert.equal(manager.getBridgeStatus().state, "missing_deps");
+  await writeFile(python, "");
+  assert.equal(manager.getBridgeStatus().depsInstalled, true);
+  assert.equal(manager.getBridgeStatus().scriptInstalled, false);
+  await writeFile(script, "");
+  assert.equal(manager.getBridgeStatus().state, "stopped");
+  const raw = {
+    state: "connected", pid: process.pid, updated_at: 12345.5, domain: "feishu",
+    last_error: "", messages_handled: 9,
+  };
+  await writeFile(statusPath, JSON.stringify(raw));
+  assert.deepEqual(manager.getBridgeStatus(), {
+    state: "connected", pid: process.pid, depsInstalled: true, scriptInstalled: true,
+    updatedAt: 12345.5, lastError: "", messagesHandled: 9,
+  });
+  await writeFile(statusPath, JSON.stringify({ ...raw, state: "starting" }));
+  assert.equal(manager.getBridgeStatus().state, "starting");
+  await writeFile(statusPath, JSON.stringify({ ...raw, pid: -1 }));
+  assert.equal(manager.getBridgeStatus().pid, undefined);
+  assert.equal(manager.getBridgeStatus().state, "stopped");
+  await writeFile(statusPath, JSON.stringify({ ...raw, state: "error", pid: 0, last_error: "bad bridge-app-secret" }));
+  assert.equal(manager.getBridgeStatus().state, "error");
+  assert.equal(manager.getBridgeStatus().lastError, "bad [redacted]");
+  await writeFile(statusPath, JSON.stringify({ ...raw, pid: "123", updated_at: "now", messages_handled: -1 }));
+  assert.equal(manager.getBridgeStatus().pid, undefined);
+  assert.equal(manager.getBridgeStatus().updatedAt, undefined);
+  assert.equal(manager.getBridgeStatus().messagesHandled, undefined);
+  await writeFile(statusPath, "{partial");
+  assert.equal(manager.getBridgeStatus().state, "stopped");
+  updateNotifyConfig({ feishuMode: "webhook" }, configPath);
+  assert.equal(manager.getBridgeStatus().state, "not_configured");
+});
+
+test("starts a detached bridge once across manager instances and stops and restarts it", async t => {
+  const { home, manager, configPath, statusPath, python, script } = await bridgeFixture(t);
+  const python3 = execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+  await symlink(python3, python);
+  await writeFile(script, [
+    "import json, os, signal, time",
+    "from pathlib import Path",
+    "status = Path(" + JSON.stringify(statusPath) + ")",
+    "def write(state):",
+    "    status.write_text(json.dumps({'state': state, 'pid': os.getpid(), 'updated_at': time.time(), 'messages_handled': 0}))",
+    "def stop(*args):",
+    "    write('stopped')",
+    "    raise SystemExit(0)",
+    "signal.signal(signal.SIGTERM, stop)",
+    "time.sleep(0.15)",
+    "write('connected')",
+    "while True: time.sleep(0.1)",
+  ].join("\n"));
+  updateNotifyConfig({ feishuEnabled: true, feishuAppId: "cli_bridge", feishuAppSecret: "bridge-app-secret" }, configPath);
+  const other = new FeishuBridgeManager(home);
+  try {
+    const started = await manager.autoStartBridge();
+    assert.ok(started.pid);
+    assert.equal((await other.startBridge()).pid, started.pid);
+    const { setTimeout: delay } = require("node:timers/promises");
+    const deadline = Date.now() + 4000;
+    while (other.getBridgeStatus().state !== "connected" && Date.now() < deadline) await delay(25);
+    assert.equal(other.getBridgeStatus().state, "connected");
+    const restarted = await other.restartBridge();
+    assert.ok(restarted.pid);
+    assert.notEqual(restarted.pid, started.pid);
+    assert.equal((await manager.startBridge()).pid, restarted.pid);
+    assert.equal((await other.stopBridge()).state, "stopped");
+    assert.equal(manager.getBridgeStatus().pid, undefined);
+    assert.equal((await readdir(dirname(statusPath))).includes("feishu_bridge_status.json"), false);
+  } finally {
+    await other.stopBridge();
+  }
 });

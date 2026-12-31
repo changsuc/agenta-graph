@@ -6,7 +6,8 @@ import { agyResumeCommand, queuePrompt, resumeCommand, sendAgyPrompt, sendExecPr
 import { appendDisposition, GraphLoader } from "./loader";
 import { layoutProject, sessionForView } from "./layout";
 import { GraphData, isDisposition, mainThread, Project, Session, Status } from "./model";
-import { defaultNotifyConfigPath, deliverExternalNotification, detectSessionTransitions, notifySettingsView, readNotifyConfig, SessionTransition, sessionStatuses, setNotifyEnabled, unreadKey, updateNotifyConfig } from "./notify";
+import { CommanderFeishuState, defaultNotifyConfigPath, deliverExternalNotification, detectSessionTransitions, NotifyConfig, NotifyConfigPatch, notifySettingsView, readNotifyConfig, redactNotifyText, resolveCommanderFeishuState, sendFeishuTestNotification, SessionTransition, sessionStatuses, setNotifyEnabled, unreadKey, updateFeishuBinding, updateNotifyConfig } from "./notify";
+import { autoStartBridge, getBridgeStatus, installBridgeDeps, restartBridge, startBridge, stopBridge } from "./feishuBridge";
 import { closeManagedProject, ManagedProjectsState, normalizeManagedProjects, openManagedProject, renameManagedProject, resolveActiveRoots } from "./projects";
 import { defaultUiSettings, mergeUiSettings, normalizeUiSettings, UiSettings } from "./settings";
 import { object } from "./telemetry";
@@ -214,6 +215,8 @@ export function activate(context: vscode.ExtensionContext): void {
   let seenStatuses = new Map<string, Status>();
   const unreadThreads = new Set<string>();
   let notifyEnabled = readNotifyConfig().enabled;
+  let notifyFingerprint = "";
+  let bridgeFingerprint = "";
 
   let managedProjects: ManagedProjectsState = normalizeManagedProjects(context.globalState.get(managedProjectsKey));
   let uiSettings: UiSettings = normalizeUiSettings(context.globalState.get(uiSettingsKey));
@@ -275,16 +278,43 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
-  function postNotifyState(): void {
-    const config = readNotifyConfig();
+  function notifyPayload(config: NotifyConfig = readNotifyConfig()) {
     notifyEnabled = config.enabled;
-    post({ type: "notifyState", notifyEnabled, notifySettings: notifySettingsView(config), unreadKeys: [...unreadThreads] });
+    const notifySettings = notifySettingsView(config);
+    const commanderFeishuStates: Record<string, CommanderFeishuState> = {};
+    for (const project of snapshot?.projects ?? []) {
+      for (const commander of project.workflow?.commanders ?? []) {
+        if (commander.conversationId) {
+          commanderFeishuStates[unreadKey(project.root, commander.conversationId)] =
+            resolveCommanderFeishuState(config, project.root, commander.conversationId);
+        }
+      }
+    }
+    const bridgeStatus = getBridgeStatus();
+    notifyFingerprint = JSON.stringify(notifySettings);
+    bridgeFingerprint = JSON.stringify(bridgeStatus);
+    return { notifyEnabled, notifySettings, commanderFeishuStates, bridgeStatus };
+  }
+
+  function postNotifyState(): void {
+    post({ type: "notifyState", ...notifyPayload(), unreadKeys: [...unreadThreads] });
   }
 
   function postSettingsState(): void {
-    const config = readNotifyConfig();
-    notifyEnabled = config.enabled;
-    post({ type: "settingsState", uiSettings, notifySettings: notifySettingsView(config) });
+    post({ type: "settingsState", uiSettings, ...notifyPayload() });
+  }
+
+  function postBridgeStatus(): void {
+    const status = getBridgeStatus();
+    const next = JSON.stringify(status);
+    if (next !== bridgeFingerprint) {
+      bridgeFingerprint = next;
+      post({ type: "bridgeStatus", bridgeStatus: status });
+    }
+  }
+
+  function startBridgeIfConfigured(): void {
+    void autoStartBridge().then(() => postBridgeStatus()).catch(() => postBridgeStatus());
   }
 
   function markRead(root: string, threadId: string): void {
@@ -375,7 +405,7 @@ export function activate(context: vscode.ExtensionContext): void {
     });
     post({
       type: "graph", projects, warnings: snapshot.warnings, focus, allProjects, query, mode, showArchived, order,
-      notifyEnabled, notifySettings: notifySettingsView(readNotifyConfig()), uiSettings, unreadKeys: [...unreadThreads],
+      ...notifyPayload(), uiSettings, unreadKeys: [...unreadThreads],
     });
     focus = undefined;
   }
@@ -409,7 +439,7 @@ export function activate(context: vscode.ExtensionContext): void {
         snapshot = data;
         snapshotScope = scope;
         const notifyConfig = readNotifyConfig();
-        const notifyChanged = notifyEnabled !== notifyConfig.enabled;
+        const notifyChanged = notifyFingerprint !== JSON.stringify(notifySettingsView(notifyConfig));
         notifyEnabled = notifyConfig.enabled;
         const transitions = notifyEnabled ? detectSessionTransitions(seenStatuses, data.projects, notifyConfig.minTurnSeconds) : [];
         seenStatuses = sessionStatuses(data.projects);
@@ -473,7 +503,7 @@ export function activate(context: vscode.ExtensionContext): void {
         type: "preferences",
         drawerWidth: context.globalState.get<number>(drawerWidthKey),
         uiSettings,
-        notifySettings: notifySettingsView(readNotifyConfig()),
+        ...notifyPayload(),
       });
       showGraph();
       void refresh();
@@ -592,19 +622,78 @@ export function activate(context: vscode.ExtensionContext): void {
     } else if (message.type === "updateNotifySettings") {
       const rawPatch = object(message.patch);
       try {
-        const updated = updateNotifyConfig({
-          enabled: typeof rawPatch.enabled === "boolean" ? rawPatch.enabled : undefined,
-          minTurnSeconds: typeof rawPatch.minTurnSeconds === "number" ? rawPatch.minTurnSeconds : undefined,
-          macosEnabled: typeof rawPatch.macosEnabled === "boolean" ? rawPatch.macosEnabled : undefined,
-          feishuEnabled: typeof rawPatch.feishuEnabled === "boolean" ? rawPatch.feishuEnabled : undefined,
-        });
+        // updateNotifyConfig validates each supported value and preserves the local raw credentials.
+        const before = notifySettingsView(readNotifyConfig());
+        const updated = updateNotifyConfig(rawPatch as NotifyConfigPatch);
+        const after = notifySettingsView(updated);
         notifyEnabled = updated.enabled;
         postNotifyState();
-        postSettingsState();
-      } catch (error) {
-        void vscode.window.showErrorMessage("Could not update notification settings. " + (error instanceof Error ? error.message : String(error)));
-        postSettingsState();
+        post({ type: "notifySettingsResult", ok: true, feishuSave: message.feishuSave === true });
+        const credsChanged = before.feishuDomain !== after.feishuDomain || before.feishuAppId !== after.feishuAppId
+          || before.feishuHasAppSecret !== after.feishuHasAppSecret || (typeof rawPatch.feishuAppSecret === "string" && rawPatch.feishuAppSecret.trim().length > 0);
+        if (!after.feishuEnabled || after.feishuMode !== "app") {
+          void stopBridge().then(() => postBridgeStatus(), () => postBridgeStatus());
+        } else if (credsChanged && getBridgeStatus().pid) {
+          void restartBridge().then(() => postBridgeStatus(), () => postBridgeStatus());
+        } else if (before.feishuEnabled !== after.feishuEnabled || before.feishuMode !== after.feishuMode
+          || before.feishuAutoStartBridge !== after.feishuAutoStartBridge || credsChanged) {
+          startBridgeIfConfigured();
+        }
+      } catch {
+        void vscode.window.showErrorMessage("Could not update notification settings. Check notify.json and its permissions.");
+        postNotifyState();
+        post({ type: "notifySettingsResult", ok: false, feishuSave: message.feishuSave === true });
       }
+    } else if (message.type === "updateFeishuBinding" && typeof message.scopeKey === "string") {
+      try {
+        if (message.binding === null) {
+          updateFeishuBinding(message.scopeKey, null);
+        } else {
+          const binding = object(message.binding);
+          if (typeof binding.enabled !== "boolean" || typeof binding.chatId !== "string" || typeof binding.label !== "string") {
+            throw new Error("Invalid Feishu binding.");
+          }
+          updateFeishuBinding(message.scopeKey, { enabled: binding.enabled, chatId: binding.chatId, label: binding.label });
+        }
+        postNotifyState();
+        post({ type: "feishuBindingResult", scopeKey: message.scopeKey, ok: true });
+      } catch {
+        void vscode.window.showErrorMessage("Could not update Feishu binding. Check notify.json and its permissions.");
+        postNotifyState();
+        post({ type: "feishuBindingResult", scopeKey: message.scopeKey, ok: false });
+      }
+    } else if (message.type === "testFeishu") {
+      const projectRoot = typeof message.projectRoot === "string" ? message.projectRoot : undefined;
+      const conversationId = typeof message.conversationId === "string" ? message.conversationId : undefined;
+      const chatId = typeof message.chatId === "string" ? message.chatId : undefined;
+      const result = await sendFeishuTestNotification({ projectRoot, conversationId, chatId });
+      if (result.ok) void vscode.window.showInformationMessage("Feishu test notification sent.");
+      else void vscode.window.showErrorMessage("Feishu test failed. " + (result.error ?? ""));
+      post({ type: "feishuTestResult", projectRoot, conversationId, ...result });
+    } else if (message.type === "feishuBridgeAction") {
+      const action = message.action;
+      let errorMessage: string | undefined;
+      try {
+        if (action === "start" || action === "restart") {
+          const status = await (action === "start" ? startBridge() : restartBridge());
+          if (!status.pid) throw new Error(status.lastError || "Bridge could not start (" + status.state + ").");
+        } else if (action === "stop") {
+          await stopBridge();
+        } else if (action === "installDeps") {
+          const result = await installBridgeDeps();
+          if (!result.ok) throw new Error(result.output.slice(-1200) || "SDK installation failed.");
+          void vscode.window.showInformationMessage("Feishu bridge SDK installed.");
+          startBridgeIfConfigured();
+        } else if (action !== "refreshStatus") {
+          return;
+        }
+      } catch (error) {
+        errorMessage = redactNotifyText(error instanceof Error ? error.message : String(error));
+        void vscode.window.showErrorMessage("Feishu bridge: " + errorMessage);
+      }
+      const bridgeStatus = getBridgeStatus();
+      bridgeFingerprint = JSON.stringify(bridgeStatus);
+      post({ type: "bridgeStatus", action, bridgeStatus, ok: !errorMessage, error: errorMessage });
     } else if (message.type === "openNotifyConfig") {
       try {
         try {
@@ -886,6 +975,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   const poll = setInterval(() => {
+    if (panel?.visible) postBridgeStatus();
     if (panel?.visible || tree.visible || (workspaceRoots().length && readNotifyConfig().enabled)) {
       void refresh();
     } else {
@@ -955,5 +1045,6 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     },
   );
+  startBridgeIfConfigured();
   void refresh();
 }

@@ -27,6 +27,37 @@ const setNotifyMinSec = document.querySelector("#set-notify-min-sec");
 const setNotifyMacos = document.querySelector("#set-notify-macos");
 const setNotifyFeishu = document.querySelector("#set-notify-feishu");
 const setNotifyFeishuHint = document.querySelector("#set-notify-feishu-hint");
+const feishuFields = document.querySelector("#feishu-config-fields");
+const feishuMode = document.querySelector("#set-feishu-mode");
+const feishuDomain = document.querySelector("#set-feishu-domain");
+const feishuAppId = document.querySelector("#set-feishu-app-id");
+const feishuAppSecret = document.querySelector("#set-feishu-app-secret");
+const clearFeishuAppSecret = document.querySelector("#clear-feishu-app-secret");
+const feishuChatId = document.querySelector("#set-feishu-chat-id");
+const feishuOpenIds = document.querySelector("#set-feishu-open-ids");
+const feishuAutoStart = document.querySelector("#set-feishu-auto-start");
+const feishuWebhookUrl = document.querySelector("#set-feishu-webhook-url");
+const clearFeishuWebhookUrl = document.querySelector("#clear-feishu-webhook-url");
+const feishuWebhookSecret = document.querySelector("#set-feishu-webhook-secret");
+const clearFeishuWebhookSecret = document.querySelector("#clear-feishu-webhook-secret");
+const feishuEventFields = {
+  question: document.querySelector("#set-feishu-event-question"),
+  error: document.querySelector("#set-feishu-event-error"),
+  turnDone: document.querySelector("#set-feishu-event-turn-done"),
+  codexWorker: document.querySelector("#set-feishu-event-codex-worker"),
+};
+const feishuAppFields = document.querySelector("#feishu-app-fields");
+const feishuWebhookFields = document.querySelector("#feishu-webhook-fields");
+const bridgeDot = document.querySelector("#feishu-bridge-dot");
+const bridgeLabel = document.querySelector("#feishu-bridge-status");
+const bridgeError = document.querySelector("#feishu-bridge-error");
+const bridgeToggle = document.querySelector("#feishu-bridge-toggle");
+const bridgeRestart = document.querySelector("#feishu-bridge-restart");
+const bridgeInstall = document.querySelector("#feishu-bridge-install");
+const bridgeRefresh = document.querySelector("#feishu-bridge-refresh");
+const feishuTest = document.querySelector("#feishu-test");
+const feishuSave = document.querySelector("#feishu-save");
+const feishuActionResult = document.querySelector("#feishu-action-result");
 const settingsOpenNotify = document.querySelector("#settings-open-notify");
 const settingsReset = document.querySelector("#settings-reset");
 const workspace = document.querySelector("#workspace");
@@ -71,7 +102,21 @@ let notifySettings = {
   macosEnabled: true,
   feishuEnabled: false,
   feishuConfigured: false,
+  feishuMode: "app",
+  feishuDomain: "feishu",
+  feishuAutoStartBridge: true,
+  feishuNotifyEvents: { question: true, error: true, turnDone: true, codexWorker: false },
+  feishuBindings: {},
 };
+let bridgeStatus;
+let bridgeAction;
+let feishuDirty = false;
+let feishuSaving = false;
+let feishuTesting = false;
+let commanderFeishuStates = {};
+const bindingDrafts = new Map();
+const bindingPending = new Set();
+const commanderTests = new Map();
 let activeWorkflow = saved.activeWorkflow === true;
 let durationTimer;
 let runningDurations = [];
@@ -567,7 +612,9 @@ function renderWorkflowProject(project, showSource) {
   for (const { commander, row, control } of list.commanderItems ?? []) {
     const id = key(project.root, commander.id, "commander");
     row.dataset.key = id;
-    controls.set(id, { commander, row, control, project, workflowNodes });
+    const item = { commander, row, control, project, workflowNodes };
+    controls.set(id, item);
+    updateCommanderFeishuBadge(item);
   }
   for (const { node, row, control, dot, opsIds } of list.items) {
     const id = key(project.root, node?.id ?? null, "workflow");
@@ -797,6 +844,149 @@ function workflowContext(selection, node, isOps, hasSession) {
   return content;
 }
 
+const feishuSourceLabels = {
+  commander: "独立绑定",
+  project: "继承项目",
+  global: "继承全局",
+  muted: "已静音",
+  unconfigured: "未配置",
+};
+
+function commanderFeishuState(project, commander) {
+  return commander.conversationId && commanderFeishuStates[project.root + "\0" + commander.conversationId];
+}
+
+function updateCommanderFeishuBadge({ project, commander, control }) {
+  const existing = control.querySelector(".commander-feishu-badge");
+  const state = commanderFeishuState(project, commander);
+  if (commander.status !== "active" || !notifySettings.feishuEnabled || !state
+    || (!state.effectiveEnabled && state.source !== "muted")) {
+    existing?.remove();
+    return;
+  }
+  const badge = existing ?? element("span", "badge");
+  badge.className = "badge commander-feishu-badge source-" + state.source;
+  badge.textContent = state.source === "muted" ? "飞书 · 静音" : "飞书";
+  badge.title = "Feishu Bot · " + feishuSourceLabels[state.source];
+  if (!existing) control.append(badge);
+}
+
+function commanderFeishuSection(project, commander) {
+  const state = commanderFeishuState(project, commander);
+  if (!state) return undefined;
+  const { scopeKey, ownBinding, projectBinding } = state;
+  const form = element("div", "feishu-fields");
+  const badge = element("span", "badge commander-feishu-badge source-" + state.source, feishuSourceLabels[state.source]);
+  const summary = element("div", "feishu-bridge-heading");
+  summary.append(badge);
+  if (state.effectiveChatId) {
+    const target = element("span", "settings-hint feishu-effective-chat", state.effectiveChatId);
+    target.title = state.effectiveChatId;
+    summary.append(target);
+  }
+  const draft = bindingDrafts.get(scopeKey) ?? {
+    chatId: ownBinding?.chatId ?? "",
+    enabled: ownBinding?.enabled ?? projectBinding?.enabled ?? true,
+    label: ownBinding?.label || commander.title,
+  };
+  const chatLabel = element("label", "feishu-field");
+  const chat = element("input");
+  chat.type = "text";
+  chat.autocomplete = "off";
+  chat.spellcheck = false;
+  chat.dataset.feishuField = "chat";
+  chat.placeholder = "留空则继承全局默认";
+  chat.value = draft.chatId;
+  chatLabel.append(element("span", "", "Chat/Open ID"), chat);
+  const enableLabel = element("label", "settings-check");
+  const enabled = element("input");
+  enabled.type = "checkbox";
+  enabled.dataset.feishuField = "enabled";
+  enabled.checked = draft.enabled;
+  enableLabel.append(enabled, element("span", "", "启用飞书推送"));
+  function rememberDraft() {
+    bindingDrafts.set(scopeKey, { chatId: chat.value, enabled: enabled.checked, label: draft.label });
+    reset.disabled = false;
+  }
+  chat.addEventListener("input", rememberDraft);
+  enabled.addEventListener("change", rememberDraft);
+
+  const actions = element("div", "feishu-actions");
+  const busy = bindingPending.has(scopeKey);
+  const testResult = commanderTests.get(scopeKey);
+  const save = button("保存绑定", "feishu-primary", () => {
+    rememberDraft();
+    bindingPending.add(scopeKey);
+    refreshCommanderFeishuSection();
+    vscode.postMessage({ type: "updateFeishuBinding", scopeKey, binding: bindingDrafts.get(scopeKey) });
+  });
+  const reset = button("恢复默认", "secondary", () => {
+    bindingPending.add(scopeKey);
+    refreshCommanderFeishuSection();
+    vscode.postMessage({ type: "updateFeishuBinding", scopeKey, binding: null });
+  });
+  const test = button(testResult?.pending ? "发送中…" : "发送测试卡片", "secondary", () => {
+    commanderTests.set(scopeKey, { pending: true });
+    refreshCommanderFeishuSection();
+    const chatId = chat.value.trim();
+    vscode.postMessage({
+      type: "testFeishu", projectRoot: project.root, conversationId: commander.conversationId,
+      ...(chatId ? { chatId } : {}),
+    });
+  });
+  chat.disabled = enabled.disabled = save.disabled = busy;
+  reset.disabled = busy || (!ownBinding && !bindingDrafts.has(scopeKey));
+  test.disabled = busy || testResult?.pending === true;
+  actions.append(save, reset, test);
+  form.append(summary, chatLabel, enableLabel, actions);
+  if (notifySettings.feishuMode === "webhook") {
+    form.append(element("div", "settings-hint", "Webhook 模式使用全局 Webhook 接收端。"));
+  }
+  if (testResult && !testResult.pending) {
+    form.append(element("div", "settings-hint", testResult.ok ? "测试卡片已发送。" : testResult.error || "测试失败。"));
+  }
+  const part = detailSection("Feishu Bot 联动", form);
+  part.classList.add("commander-feishu");
+  return part;
+}
+
+function refreshCommanderFeishuSection() {
+  if (!selectedControl?.commander?.conversationId) return;
+  const current = details.querySelector(".commander-feishu");
+  const replacement = commanderFeishuSection(selectedControl.project, selectedControl.commander);
+  if (current && replacement) {
+    const active = document.activeElement;
+    const field = current.contains(active) ? active.dataset.feishuField : undefined;
+    const start = field === "chat" ? active.selectionStart : undefined;
+    const end = field === "chat" ? active.selectionEnd : undefined;
+    current.replaceWith(replacement);
+    if (field) {
+      const next = replacement.querySelector('[data-feishu-field="' + field + '"]');
+      next?.focus({ preventScroll: true });
+      if (field === "chat") next?.setSelectionRange(start, end);
+    }
+  } else if (replacement || current) {
+    renderDetails();
+  }
+}
+
+function acceptNotifyData(data, refreshExisting = true) {
+  const oldCommanderStates = commanderFeishuStates;
+  const oldEnabled = notifySettings.feishuEnabled;
+  const oldMode = notifySettings.feishuMode;
+  if (data.notifySettings) notifySettings = data.notifySettings;
+  if (data.commanderFeishuStates) commanderFeishuStates = data.commanderFeishuStates;
+  if (data.bridgeStatus) bridgeStatus = data.bridgeStatus;
+  const changed = oldEnabled !== notifySettings.feishuEnabled || oldMode !== notifySettings.feishuMode
+    || JSON.stringify(oldCommanderStates) !== JSON.stringify(commanderFeishuStates);
+  if (changed && refreshExisting) {
+    for (const item of controls.values()) {
+      if (item.commander) updateCommanderFeishuBadge(item);
+    }
+    refreshCommanderFeishuSection();
+  }
+}
+
 function renderDetails() {
   details.hidden = splitter.hidden = !selectedControl;
   if (!selectedControl) {
@@ -839,6 +1029,10 @@ function renderDetails() {
       meta.append(element("dt", "", "Updated"), element("dd", "", date(commander.updatedAt)?.toLocaleString() ?? "—"));
     }
     if (meta.childElementCount) content.push(meta);
+    if (commander.conversationId) {
+      const feishuSection = commanderFeishuSection(project, commander);
+      if (feishuSection) content.push(feishuSection);
+    }
     content.push(detailSection("Summary", element("p", "", commander.summary ?? "No summary recorded.")));
 
     const allCmds = project.workflow.commanders ?? [];
@@ -1382,6 +1576,8 @@ window.addEventListener("message", ({ data }) => {
     const active = document.activeElement;
     const activeKey = active?.closest("[data-key]")?.dataset.key;
     const wasDisclosure = active?.classList.contains("disclosure");
+    const activeFeishuField = active?.closest(".commander-feishu") ? active.dataset.feishuField : undefined;
+    const activeFeishuSelection = activeFeishuField === "chat" ? [active.selectionStart, active.selectionEnd] : undefined;
     const sameView = data.mode === viewOptions.mode && data.order === viewOptions.order;
     const prevTimelineTop = timeline.scrollTop;
     const prevTimelineLeft = timeline.scrollLeft;
@@ -1402,7 +1598,7 @@ window.addEventListener("message", ({ data }) => {
     const projects = data.projects;
     setNotifyButton(notifyToggle, data.notifyEnabled);
     if (data.uiSettings) uiSettings = data.uiSettings;
-    if (data.notifySettings) notifySettings = data.notifySettings;
+    acceptNotifyData(data, false);
     syncSettingsPanel();
     unreadKeys.clear();
     if (Array.isArray(data.unreadKeys)) {
@@ -1444,14 +1640,18 @@ window.addEventListener("message", ({ data }) => {
     if (data.focus) {
       selectedControl?.row.scrollIntoView({ block: "nearest" });
       selectedControl?.control.focus({ preventScroll: true });
+    } else if (activeFeishuField && prevSelectedKey === nextSelectedKey) {
+      const field = details.querySelector('[data-feishu-field="' + activeFeishuField + '"]');
+      field?.focus({ preventScroll: true });
+      if (activeFeishuSelection) field?.setSelectionRange(...activeFeishuSelection);
     } else {
       const focused = controls.get(activeKey);
       (wasDisclosure ? focused?.row.querySelector(".disclosure") : focused?.control)?.focus({ preventScroll: true });
     }
   } else if (data.type === "notifyState") {
     setNotifyButton(notifyToggle, data.notifyEnabled);
-    if (data.notifySettings) notifySettings = data.notifySettings;
-    else notifySettings = { ...notifySettings, enabled: Boolean(data.notifyEnabled) };
+    acceptNotifyData(data);
+    if (!data.notifySettings) notifySettings = { ...notifySettings, enabled: Boolean(data.notifyEnabled) };
     syncSettingsPanel();
     unreadKeys.clear();
     for (const item of data.unreadKeys) unreadKeys.add(item);
@@ -1461,11 +1661,34 @@ window.addEventListener("message", ({ data }) => {
       uiSettings = data.uiSettings;
       rerenderWorkflowWithSettings();
     }
-    if (data.notifySettings) {
-      notifySettings = data.notifySettings;
-      setNotifyButton(notifyToggle, notifySettings.enabled);
-    }
+    acceptNotifyData(data);
+    setNotifyButton(notifyToggle, notifySettings.enabled);
     syncSettingsPanel();
+  } else if (data.type === "notifySettingsResult" && data.feishuSave) {
+    feishuSaving = false;
+    if (data.ok) feishuDirty = false;
+    showFeishuActionResult(data.ok ? "飞书设置已保存。" : "保存失败，请检查 notify.json。");
+    syncSettingsPanel();
+  } else if (data.type === "feishuBindingResult") {
+    bindingPending.delete(data.scopeKey);
+    if (data.ok) bindingDrafts.delete(data.scopeKey);
+    refreshCommanderFeishuSection();
+  } else if (data.type === "feishuTestResult") {
+    if (data.conversationId) {
+      commanderTests.set("conversation:" + data.conversationId, data);
+      refreshCommanderFeishuSection();
+    } else {
+      feishuTesting = false;
+      showFeishuActionResult(data.ok ? "测试卡片已发送。" : data.error || "测试失败。");
+      syncBridgeControls();
+    }
+  } else if (data.type === "bridgeStatus") {
+    bridgeStatus = data.bridgeStatus;
+    if (data.action && data.action === bridgeAction) {
+      bridgeAction = undefined;
+      showFeishuActionResult(data.ok === false ? data.error || "Bridge operation failed." : "");
+    }
+    syncBridgeControls();
   } else if (data.type === "copiedResume") {
     const copy = details.querySelector(".copy-resume");
     if (copy?.dataset.threadId === data.threadId && selectedControl?.project.root === data.root) copy.textContent = "Copied";
@@ -1475,7 +1698,7 @@ window.addEventListener("message", ({ data }) => {
       applyDrawerWidth();
     }
     if (data.uiSettings) uiSettings = data.uiSettings;
-    if (data.notifySettings) notifySettings = data.notifySettings;
+    acceptNotifyData(data);
     syncSettingsPanel();
   } else if (data.type === "loading") {
     if (data.focus?.root) collapsedProjects.delete(data.focus.root);
@@ -1550,7 +1773,7 @@ search.addEventListener("input", () => {
 document.addEventListener("keydown", event => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-  if (event.target instanceof Element && event.target.closest("input, textarea, [contenteditable]")) return;
+  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
   if (moveSelection(event.key === "ArrowDown" ? 1 : -1)) event.preventDefault();
 });
 function syncSettingsPanel() {
@@ -1566,14 +1789,35 @@ function syncSettingsPanel() {
     setNotifyMinSec.value = String(notifySettings.minTurnSeconds ?? 20);
   }
   setNotifyMacos.checked = Boolean(notifySettings.macosEnabled);
-  setNotifyFeishu.checked = Boolean(notifySettings.feishuEnabled);
-  setNotifyFeishuHint.textContent = notifySettings.feishuConfigured ? "" : "(未配置 webhook)";
+  if (!feishuDirty && !feishuSaving) {
+    setNotifyFeishu.checked = Boolean(notifySettings.feishuEnabled);
+    feishuMode.value = notifySettings.feishuMode ?? "app";
+    feishuDomain.value = notifySettings.feishuDomain ?? "feishu";
+    feishuAppId.value = notifySettings.feishuAppId ?? "";
+    feishuChatId.value = notifySettings.feishuDefaultChatId ?? "";
+    feishuOpenIds.value = (notifySettings.feishuAllowedOpenIds ?? []).join(", ");
+    feishuAutoStart.checked = Boolean(notifySettings.feishuAutoStartBridge);
+    feishuAppSecret.placeholder = notifySettings.feishuHasAppSecret ? "已配置（留空保持不变）" : "App Secret";
+    feishuWebhookUrl.placeholder = notifySettings.feishuWebhookConfigured ? "已配置（留空保持不变）" : "Webhook URL";
+    feishuWebhookSecret.placeholder = notifySettings.feishuHasWebhookSecret ? "已配置（留空保持不变）" : "Webhook Secret";
+    clearFeishuCredentials();
+    for (const [event, input] of Object.entries(feishuEventFields)) input.checked = Boolean(notifySettings.feishuNotifyEvents?.[event]);
+  }
+  setNotifyFeishuHint.textContent = notifySettings.feishuConfigured ? "" : "· 未配置";
+  syncFeishuMode();
+  syncBridgeControls();
 }
 
 function setSettingsOpen(open) {
   settingsPopover.hidden = !open;
   settingsToggle.setAttribute("aria-expanded", String(open));
-  if (open) syncSettingsPanel();
+  if (open) {
+    syncSettingsPanel();
+    vscode.postMessage({ type: "feishuBridgeAction", action: "refreshStatus" });
+  } else {
+    feishuDirty = false;
+    clearFeishuCredentials();
+  }
 }
 
 function rerenderWorkflowWithSettings() {
@@ -1628,7 +1872,103 @@ setNotifyMinSec.addEventListener("change", () => {
   patchNotifySettings({ minTurnSeconds: val });
 });
 setNotifyMacos.addEventListener("change", () => patchNotifySettings({ macosEnabled: setNotifyMacos.checked }));
-setNotifyFeishu.addEventListener("change", () => patchNotifySettings({ feishuEnabled: setNotifyFeishu.checked }));
+function clearFeishuCredentials() {
+  feishuAppSecret.value = feishuWebhookUrl.value = feishuWebhookSecret.value = "";
+  clearFeishuAppSecret.checked = clearFeishuWebhookUrl.checked = clearFeishuWebhookSecret.checked = false;
+}
+
+function syncFeishuMode() {
+  feishuAppFields.hidden = feishuMode.value !== "app";
+  feishuWebhookFields.hidden = feishuMode.value !== "webhook";
+}
+
+function showFeishuActionResult(message) {
+  feishuActionResult.textContent = message;
+  feishuActionResult.hidden = !message;
+}
+
+function syncBridgeControls() {
+  const status = bridgeStatus;
+  const state = status?.state ?? "checking";
+  const labels = {
+    connected: "Connected", starting: "Starting…", stopped: "Stopped", error: "Error",
+    missing_deps: "Missing dependencies", not_configured: "Not configured", checking: "Checking…",
+  };
+  bridgeDot.className = "bridge-dot state-" + state;
+  bridgeLabel.textContent = "Bridge · " + (labels[state] ?? state)
+    + (status?.pid ? " · PID " + status.pid : "")
+    + (status?.messagesHandled ? " · " + status.messagesHandled + " messages" : "");
+  bridgeError.textContent = status?.lastError || (status && !status.scriptInstalled ? "未安装 feishu_bridge.py，请先安装通知 Hook。" : "");
+  bridgeError.hidden = !bridgeError.textContent;
+  const running = Boolean(status?.pid);
+  const busy = Boolean(bridgeAction);
+  bridgeToggle.textContent = running ? "Stop" : "Start";
+  bridgeToggle.disabled = busy || (!running && (feishuDirty || !status?.depsInstalled || !status.scriptInstalled || state === "not_configured"));
+  bridgeRestart.hidden = !running;
+  bridgeRestart.disabled = busy || feishuDirty || notifySettings.feishuMode !== "app";
+  bridgeInstall.hidden = !status || (status.depsInstalled && state !== "error");
+  bridgeInstall.disabled = busy || running;
+  bridgeRefresh.disabled = busy;
+  feishuFields.disabled = feishuSaving;
+  feishuSave.disabled = feishuSaving || !feishuDirty;
+  feishuSave.textContent = feishuSaving ? "Saving…" : "Save Feishu";
+  feishuTest.disabled = feishuDirty || feishuSaving || feishuTesting || !notifySettings.feishuConfigured;
+  feishuTest.textContent = feishuTesting ? "Sending…" : "Send Test";
+}
+
+function runBridgeAction(action) {
+  bridgeAction = action;
+  showFeishuActionResult(action === "installDeps" ? "Installing SDK…" : "");
+  syncBridgeControls();
+  vscode.postMessage({ type: "feishuBridgeAction", action });
+}
+
+function markFeishuDirty() {
+  feishuDirty = true;
+  syncFeishuMode();
+  syncBridgeControls();
+}
+feishuFields.addEventListener("input", markFeishuDirty);
+feishuFields.addEventListener("change", markFeishuDirty);
+feishuSave.addEventListener("click", () => {
+  const patch = {
+    feishuEnabled: setNotifyFeishu.checked,
+    feishuMode: feishuMode.value,
+    feishuNotifyEvents: Object.fromEntries(Object.entries(feishuEventFields).map(([event, input]) => [event, input.checked])),
+  };
+  if (patch.feishuMode === "app") {
+    Object.assign(patch, {
+      feishuDomain: feishuDomain.value,
+      feishuAppId: feishuAppId.value,
+      feishuDefaultChatId: feishuChatId.value,
+      feishuAllowedOpenIds: feishuOpenIds.value.split(/[,，\s]+/).map(value => value.trim()).filter(Boolean),
+      feishuAutoStartBridge: feishuAutoStart.checked,
+      feishuClearAppSecret: clearFeishuAppSecret.checked,
+    });
+    if (feishuAppSecret.value) patch.feishuAppSecret = feishuAppSecret.value;
+  } else {
+    patch.feishuClearWebhookSecret = clearFeishuWebhookSecret.checked;
+    if (feishuWebhookSecret.value) patch.feishuWebhookSecret = feishuWebhookSecret.value;
+    if (clearFeishuWebhookUrl.checked || feishuWebhookUrl.value) {
+      patch.feishuWebhookUrl = clearFeishuWebhookUrl.checked ? "" : feishuWebhookUrl.value;
+    }
+  }
+  feishuSaving = true;
+  clearFeishuCredentials();
+  showFeishuActionResult("");
+  syncBridgeControls();
+  vscode.postMessage({ type: "updateNotifySettings", patch, feishuSave: true });
+});
+bridgeToggle.addEventListener("click", () => runBridgeAction(bridgeStatus?.pid ? "stop" : "start"));
+bridgeRestart.addEventListener("click", () => runBridgeAction("restart"));
+bridgeInstall.addEventListener("click", () => runBridgeAction("installDeps"));
+bridgeRefresh.addEventListener("click", () => runBridgeAction("refreshStatus"));
+feishuTest.addEventListener("click", () => {
+  feishuTesting = true;
+  showFeishuActionResult("");
+  syncBridgeControls();
+  vscode.postMessage({ type: "testFeishu" });
+});
 settingsOpenNotify.addEventListener("click", () => {
   setSettingsOpen(false);
   vscode.postMessage({ type: "openNotifyConfig" });

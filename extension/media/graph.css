@@ -605,7 +605,7 @@ button:disabled { opacity: .6; cursor: default; }
   top: 44px;
   right: 12px;
   z-index: 40;
-  width: 292px;
+  width: 350px;
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - 58px);
   overflow: auto;
@@ -695,3 +695,109 @@ button:disabled { opacity: .6; cursor: default; }
   color: var(--vscode-textLink-foreground);
   padding: 3px 6px;
 }
+
+/* Feishu credentials, routing and bridge controls */
+.feishu-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+.feishu-field {
+  display: grid;
+  grid-template-columns: minmax(90px, 112px) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.feishu-field input, .feishu-field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 1px solid var(--vscode-input-border, var(--border));
+  border-radius: 4px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+.feishu-field select {
+  background: var(--vscode-dropdown-background, var(--vscode-input-background));
+  color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
+}
+.feishu-field input::placeholder { color: var(--vscode-input-placeholderForeground, var(--muted)); }
+.feishu-field select:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
+.feishu-events {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+.feishu-bridge-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.feishu-bridge-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+#feishu-bridge-status { flex: 1; font-size: 11px; overflow-wrap: anywhere; }
+#feishu-bridge-refresh { min-height: 20px; padding: 0 4px; }
+.bridge-dot {
+  display: inline-block;
+  flex: 0 0 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.bridge-dot.state-connected { background: var(--vscode-charts-green, #89d185); }
+.bridge-dot.state-starting { background: var(--vscode-charts-yellow, #cca700); }
+.bridge-dot.state-error { background: var(--vscode-charts-red, #f14c4c); }
+.bridge-dot.state-missing_deps { background: var(--vscode-charts-orange, #d18616); }
+.feishu-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.feishu-actions button { min-height: 25px; padding: 3px 7px; font-size: 11px; }
+.feishu-primary {
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+.feishu-primary:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }
+#feishu-bridge-error, #feishu-action-result { overflow-wrap: anywhere; }
+#feishu-bridge-error { color: var(--vscode-errorForeground, var(--muted)); }
+.commander-feishu-badge {
+  flex: none;
+  color: var(--vscode-charts-green, #89d185);
+  border-color: color-mix(in srgb, currentColor 55%, var(--border));
+}
+.commander-feishu-badge.source-global, .commander-feishu-badge.source-project {
+  color: var(--vscode-textLink-foreground);
+}
+.commander-feishu-badge.source-muted, .commander-feishu-badge.source-unconfigured {
+  color: var(--muted);
+  border-color: var(--border);
+}
+.feishu-effective-chat {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+}
+.commander-feishu .feishu-field { grid-template-columns: minmax(0, 1fr); gap: 3px; }
