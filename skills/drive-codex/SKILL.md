@@ -18,7 +18,9 @@ python3 "$D/drive_codex.py" models
 python3 "$D/drive_codex.py" new --project /path/to/project \
   --title "s2-1-Prototype" --workflow-node s2-1 --workflow-from m1 \
   --workflow-stage S2 --workflow-edge fork -p "<task>"
-python3 "$D/drive_codex.py" send <thread_id> -m "<follow-up>"
+python3 "$D/drive_codex.py" send <thread_id> --stdin <<'EOF'
+<follow-up>
+EOF
 python3 "$D/drive_codex.py" watch <thread_id> --from-line <N>
 python3 "$D/drive_codex.py" watch --project /path/to/project --events question,complete
 ```
@@ -47,7 +49,7 @@ python3 "$D/watch_job.py" --host <ssh_host> --slurm 1001,1002 --slurm 1003 \
 python3 "$D/watch_job.py" --pid 1234 --pid 5678 --progress-cmd 'wc -l < progress.csv'
 ```
 
-Watch once per batch; all targets must complete for exit 0, unless `--ready-cmd` returns exit 0 early (`core_ready`, exit 5) to unblock mainline while long-tail jobs keep running. Failure (1), deadline (2), stall (3), repeated SSH failures (4), or `--budget-hours` (persisted via `--state`) cumulative budget escalation (6) wake immediately. The watcher checks accounting/PID disappearance, leaves jobs untouched, and skips stalls for queued-only allocations. Progress is a shared batch signal. Defaults: 30s poll, 1800s deadline, 3 unchanged intervals, 3 SSH failures, 20s probe timeout. Use `--verbose` for stdout heartbeats or `--log-file <path>` for timestamped heartbeats; otherwise only the final summary prints (at most 15 lines and 1,500 characters). Truncated final details are recorded with --log-file.
+Watch once per batch; all targets must complete for exit 0, unless `--ready-cmd` returns exit 0 early (`core_ready`, exit 5) to unblock mainline while long-tail jobs keep running. Use `--status-cmd <cmd>` (`<id>|<queued|running|completed|failed>[|<detail>]`) for external orchestrators, `--max-sec-per-step <S>` (numeric or `key=step` `--progress-cmd`, `--warmup-steps`) for slowdown alerts (`slow_throughput`, exit 7), and `--notify-cmd <cmd>` for out-of-band alerts. Failure (1), deadline (2), stall (3), probe/SSH failures (4), or `--budget-hours` (`--state`) escalation (6) wake immediately. Watcher checks accounting/PID exit, leaves jobs untouched, and skips stalls while queued. Defaults: 30s poll, 1800s deadline, 3 unchanged intervals, 3 probe failures, 20s timeout; `--verbose`/`--log-file` log heartbeats, else summary only (<=15 lines, <=1,500 chars).
 
 ## Ownership, audit, and closure
 

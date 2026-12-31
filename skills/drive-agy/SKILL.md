@@ -70,8 +70,9 @@ Both register a `sub` commander beneath active main; `register-subcmd` accepts `
 ### 2. Send a Follow-Up Prompt to an Existing Agy Session
 ```bash
 python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py send "<conversation_id>" \
-  --project "/path/to/project" \
-  -m "<follow-up instruction>"
+  --project "/path/to/project" --stdin <<'EOF'
+<follow-up instruction>
+EOF
 ```
 
 ### 3. Register a Native `invoke_subagent` Session onto Workflow Map
@@ -111,4 +112,6 @@ python3 ~/.gemini/config/skills/drive-agy/scripts/drive_agy.py mark "<conversati
 ## Operational Guardrails
 - Keep standalone prompts self-contained with explicit acceptance criteria and stop conditions (`--mode accept-edits` for normal repo work, `--mode plan` for read-only research/audits).
 - For long-running `drive_agy.py new/send` runs, let the command background naturally and wait for completion rather than polling.
+- **Milestone rotation for long-lived Ops Sub-Cmds**: Hand over and retire long-running Ops Sub-Commanders at major phase/milestone boundaries (with active job IDs, log/checkpoint paths, and `watch_job.py --state` paths persisted on disk) rather than accumulating multi-day context bloat.
+- **Post-restart recovery**: Agy server restarts stop both `schedule` timers and background `watch_job.py` tasks. On receiving a server-restart notice, revive the Ops Sub-Commander via `send_message`, re-check live remote job status and `DONE.json` markers, and re-attach `watch_job.py --state <path>`.
 - Never omit `mark` / `workflow_graph.py update` when a subagent or standalone Agy session concludes, so `Workflow Map` accurately reflects `merged`, `parked`, or `abandoned`.
