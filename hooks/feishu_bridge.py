@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from urllib.parse import unquote, urlparse
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import feishu_client as feishu
@@ -157,6 +158,57 @@ def parse_agy_output(stdout, stderr, returncode):
     return fallback or ("执行失败。" if failed else "当前回合已完成。"), failed
 
 
+def try_inject_live_terminal(conversation_id, text, timeout_sec=3.0):
+    live = feishu.lookup_live_session(conversation_id)
+    agy_pid = live.get("agy_pid")
+    ancestor_pids = live.get("ancestor_pids")
+    if not ancestor_pids or not feishu.is_live_agy_pid(agy_pid):
+        return {"injected": False, "live_elsewhere": False}
+
+    req_id = uuid.uuid4().hex
+    request_path = feishu.INBOX_DIR / f"{req_id}.json"
+    ack_path = feishu.INBOX_DIR / f"{req_id}.ack.json"
+    try:
+        feishu.INBOX_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        feishu.INBOX_DIR.chmod(0o700)
+        feishu.atomic_write_json(request_path, {"id": req_id, "conversation_id": conversation_id,
+                                               "agy_pid": agy_pid, "ancestor_pids": ancestor_pids,
+                                               "text": text, "created_at": time.time()})
+    except OSError:
+        return {"injected": False, "live_elsewhere": True}
+
+    def consume_ack():
+        ack = feishu.read_json(ack_path)
+        ack_path.unlink(missing_ok=True)
+        return {"injected": bool(ack.get("ok")), "terminal_name": ack.get("terminalName", ""),
+                "error": ack.get("error", ""), "live_elsewhere": False}
+
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        if ack_path.is_file():
+            return consume_ack()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
+    try:
+        request_path.unlink()
+    except FileNotFoundError:
+        # Another VS Code window already claimed the request (renamed to .claimed);
+        # wait a short grace window for its ack to avoid double execution.
+        grace_deadline = time.monotonic() + 1.5
+        while True:
+            if ack_path.is_file():
+                return consume_ack()
+            remaining = grace_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+    except OSError:
+        pass
+    return {"injected": False, "live_elsewhere": True}
+
+
 class FeishuBridge:
     def __init__(self, cfg):
         self.config = cfg
@@ -292,6 +344,21 @@ class FeishuBridge:
             project = target["project_root"]
             title = target.get("commander_title") or target.get("commander_id") or conversation_id[:8]
             route = {**target, "chat_id": chat_id}
+            notify_user.update_state(conversation_id, feishu_force_reply_once=True, feishu_force_reply_at=time.time(),
+                                     feishu_reply_message_id=message_id, feishu_reply_chat_id=chat_id,
+                                     bridge_running_until=0)
+            inject = try_inject_live_terminal(conversation_id, text)
+            if inject["injected"]:
+                ack = self.reply(message_id, f"⚡ 已实时输入本机 VS Code 终端（{inject['terminal_name'] or 'agy'}），执行中，完成后自动回传结果…")
+                if ack.get("ok"):
+                    feishu.record_message_route(ack["message_id"], route)
+                return
+            state_path = notify_user.state_file(conversation_id)
+            with feishu.json_lock(state_path):
+                cur_state = feishu.read_json(state_path)
+                if cur_state.get("feishu_reply_message_id") == message_id:
+                    cur_state.update(feishu_force_reply_once=False, feishu_reply_message_id="", feishu_reply_chat_id="")
+                    feishu.atomic_write_json(state_path, cur_state)
             ack = self.reply(message_id, f"⏳ 已转发给 {Path(project).name} · {title}，处理中...")
             if ack.get("ok"):
                 feishu.record_message_route(ack["message_id"], route)
@@ -308,7 +375,8 @@ class FeishuBridge:
             try:
                 executable = shutil.which("agy") or "/opt/homebrew/bin/agy"
                 result = subprocess.run([executable, "--resume", conversation_id, "-p", text, "--output-format", "json"],
-                                        cwd=project, capture_output=True, text=True, errors="replace", timeout=timeout)
+                                        cwd=project, capture_output=True, text=True, errors="replace", timeout=timeout,
+                                        env={**os.environ, "AGY_FEISHU_BRIDGE_EXEC": "1"})
                 response, failed = parse_agy_output(result.stdout, result.stderr, result.returncode)
             except subprocess.TimeoutExpired:
                 response, failed = f"执行超时（{timeout:g}s），请稍后重试。", True
@@ -317,8 +385,10 @@ class FeishuBridge:
             finally:
                 notify_user.update_state(conversation_id, bridge_reply_at=time.time(), bridge_running_until=0)
             template = "red" if failed else "orange" if response.rstrip().endswith(("?", "？")) else "blue"
-            card = feishu.build_card(f"Agy · {title}", Path(project).name, response, template,
-                                     feishu.commander_footer(target.get("commander_id"), conversation_id))
+            footer = feishu.commander_footer(target.get("commander_id"), conversation_id)
+            if inject.get("live_elsewhere"):
+                footer += f"\n⚠️ 检测到该会话在其他终端打开，回电脑后请重新 agy -r {conversation_id[:8]} 同步"
+            card = feishu.build_card(f"Agy · {title}", Path(project).name, response, template, footer)
             reply = self.reply(message_id, card, "interactive")
             if reply.get("ok"):
                 feishu.record_message_route(reply["message_id"], route)

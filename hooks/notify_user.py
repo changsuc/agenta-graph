@@ -27,14 +27,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import feishu_client as feishu
 from feishu_client import load_config
 
-STATE_DIR = Path("/tmp/agy-notify-state")
+STATE_DIR = feishu.AGY_HOME / "feishu_notify_state"
 EVENT_TEMPLATES = {"question": "orange", "error": "red", "turn_done": "blue",
                    "codex_worker": "blue", "test": "blue"}
 
 
 def state_file(conversation_id: str) -> Path:
     safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", conversation_id or "default")
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    STATE_DIR.chmod(0o700)
     return STATE_DIR / f"{safe}.json"
 
 
@@ -160,14 +161,20 @@ def send_macos(title: str, subtitle: str, body: str, sound: str, activate_bundle
 
 
 def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="",
-                   conversation_id="", chat_id=""):
-    if not feishu.should_notify_feishu_event(cfg, event_type):
+                   conversation_id="", chat_id="", reply_to_message_id="", force_feishu=False):
+    fs = cfg.get("feishu") or {}
+    if (not cfg.get("enabled", True) or not fs.get("enabled") or
+            (not force_feishu and not feishu.should_notify_feishu_event(cfg, event_type))):
         return {"ok": False, "error": "Feishu notification is disabled for this event"}
-    fs = cfg["feishu"]
+    if force_feishu and feishu.resolve_feishu_route(cfg, project, conversation_id) is None:
+        return {"ok": False, "error": "Feishu route is muted"}
     target = feishu.resolve_feishu_route(cfg, project, conversation_id, chat_id)
     if target is None:
         return {"ok": False, "error": "Feishu route is muted"}
     template = EVENT_TEMPLATES[event_type]
+    body = body.strip()
+    if len(body) > 800:
+        body = body[:799].rstrip() + "…"
     mode = fs.get("mode")
     if mode is None:
         mode = "webhook" if fs.get("webhook_url") and not fs.get("app_id") else "app"
@@ -176,7 +183,7 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
                                        title, subtitle, body, template)
     if mode != "app":
         return {"ok": False, "error": "Unsupported Feishu notification mode"}
-    if not target:
+    if not target and not reply_to_message_id:
         return {"ok": False, "error": "No Feishu target configured"}
     commander = feishu.resolve_commander_info(project, conversation_id)
     footer = feishu.commander_footer(commander.get("id"), conversation_id) if conversation_id else ""
@@ -184,7 +191,9 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
     try:
         domain = fs.get("domain", "feishu")
         token = feishu.get_tenant_access_token(fs.get("app_id"), fs.get("app_secret"), domain)
-        result = feishu.send_app_card(token, target, card, domain)
+        result = feishu.reply_app_message(token, reply_to_message_id, card, "interactive", domain) if reply_to_message_id else {}
+        if not result.get("ok"):
+            result = feishu.send_app_card(token, target, card, domain)
         if result.get("ok") and conversation_id:
             feishu.record_message_route(result["message_id"], {
                 "conversation_id": conversation_id, "project_root": project,
@@ -197,7 +206,7 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
 
 
 def deliver_now(title, subtitle, body, event_type="turn_done", project="", conversation_id="",
-                chat_id="", skip_feishu=False):
+                chat_id="", skip_feishu=False, reply_to_message_id="", force_feishu=False):
     cfg = load_config()
     if not cfg.get("enabled", True):
         return
@@ -208,17 +217,24 @@ def deliver_now(title, subtitle, body, event_type="turn_done", project="", conve
                        str(mac.get("activate_bundle_id") or "com.microsoft.VSCode"))
         except Exception:
             pass
-    if not skip_feishu:
-        deliver_feishu(cfg, title, subtitle, body, event_type, project, conversation_id, chat_id)
+    if force_feishu or not skip_feishu:
+        deliver_feishu(cfg, title, subtitle, body, event_type, project, conversation_id, chat_id,
+                       reply_to_message_id, force_feishu)
 
 
 def spawn_delivery(title, subtitle, body, event_type="turn_done", project="", conversation_id="",
-                   skip_feishu=False):
+                   skip_feishu=False, chat_id="", reply_to_message_id="", force_feishu=False):
     cmd = [sys.executable, str(Path(__file__).resolve()), "--deliver", "--title=" + title,
            "--subtitle=" + subtitle, "--body=" + body, "--event-type", event_type,
            "--project", project, "--conversation-id", conversation_id]
     if skip_feishu:
         cmd.append("--skip-feishu")
+    if chat_id:
+        cmd.extend(["--chat-id", chat_id])
+    if reply_to_message_id:
+        cmd.extend(["--reply-to-message-id", reply_to_message_id])
+    if force_feishu:
+        cmd.append("--force-feishu")
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -255,6 +271,14 @@ def handle_hook() -> None:
     conversation_id = str(payload.get("conversationId") or "")
     state_id = conversation_id or "default"
     cfg = load_config()
+    bridge_exec = bool(os.environ.get("AGY_FEISHU_BRIDGE_EXEC"))
+    if event in ("PreInvocation", "PreToolUse", "Stop") and conversation_id not in ("", "default") and not bridge_exec:
+        agy_pid, ancestors = feishu.discover_ancestor_pids()
+        if agy_pid:
+            try:
+                feishu.record_live_session(conversation_id, agy_pid, ancestors, project_root(payload))
+            except OSError:
+                pass  # An unavailable registry must not interrupt the TUI.
     if event == "PreInvocation":
         st = load_state(state_id)
         user_input = str(payload.get("lastUserInput") or "")
@@ -277,33 +301,48 @@ def handle_hook() -> None:
     if event == "Stop":
         reason = str(payload.get("terminationReason") or "")
         fully_idle = bool(payload.get("fullyIdle", True))
-        st = load_state(state_id)
         now = time.time()
+        force_reply = False
+        reply_options = {}
+        if fully_idle:
+            path = state_file(state_id)
+            with feishu.json_lock(path):
+                st = feishu.read_json(path)
+                changes = {"started_at": 0}
+                if not bridge_exec:
+                    has_force = bool(st.get("feishu_force_reply_once")) and (now - float(st.get("feishu_force_reply_at") or 0) < 1800)
+                    if has_force:
+                        changes.update(feishu_force_reply_once=False, feishu_reply_message_id="", feishu_reply_chat_id="")
+                        if reason != "USER_CANCELED":
+                            force_reply = True
+                            reply_options = {"chat_id": str(st.get("feishu_reply_chat_id") or ""),
+                                             "reply_to_message_id": str(st.get("feishu_reply_message_id") or ""),
+                                             "force_feishu": True}
+                feishu.atomic_write_json(path, {**st, **changes})
+        else:
+            st = load_state(state_id)
         started_at = float(st.get("started_at") or 0)
         elapsed = now - started_at if started_at > 0 else 0.0
         notified_ask_at = float(st.get("notified_ask_at") or 0)
-        if fully_idle:
-            update_state(state_id, started_at=0)
-
         if cfg.get("enabled", True) and fully_idle and reason != "USER_CANCELED":
             project = project_root(payload)
             label = commander_label(project, conversation_id)
-            skip_feishu = bridge_handled_turn(st, now)
+            skip_feishu = not force_reply and bridge_handled_turn(st, now)
             if reason == "ERROR":
                 spawn_delivery(f"Agy 异常中断 · {label}", "ERROR",
                                str(payload.get("error") or "执行发生错误，请检查终端。"),
-                               "error", project, conversation_id, skip_feishu)
+                               "error", project, conversation_id, skip_feishu, **reply_options)
             else:
                 reply = extract_last_assistant_text(str(payload.get("transcriptPath") or ""))
                 has_q = bool(cfg.get("notify_on_question", True)) and looks_like_question(reply)
                 # Avoid a duplicate question immediately after ask_question,
                 # while still reporting a completed turn if the reply is final.
-                if (has_q and now - notified_ask_at > 10) or (not has_q and elapsed >= float(cfg.get("min_turn_seconds", 20))):
+                if force_reply or (has_q and now - notified_ask_at > 10) or (not has_q and elapsed >= float(cfg.get("min_turn_seconds", 20))):
                     duration = f"耗时 {int(elapsed)}s" if elapsed >= 1 else ""
                     subtitle = "等待你确认" if has_q else " · ".join(filter(None, ("本轮完成", duration)))
                     title = f"Agy 等待回复 · {label}" if has_q else f"Agy 已完成 · {label}"
                     spawn_delivery(title, subtitle, reply or "当前回合已完成，等待你的下一步指令。",
-                                   "question" if has_q else "turn_done", project, conversation_id, skip_feishu)
+                                   "question" if has_q else "turn_done", project, conversation_id, skip_feishu, **reply_options)
     print("{}")
 
 
@@ -313,6 +352,8 @@ def main() -> int:
     parser.add_argument("--test-feishu", action="store_true", help="Send a synchronous Feishu test card")
     parser.add_argument("--deliver", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--skip-feishu", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--reply-to-message-id", default="")
+    parser.add_argument("--force-feishu", action="store_true")
     parser.add_argument("--title", default="")
     parser.add_argument("--subtitle", default="")
     parser.add_argument("--body", default="")
@@ -334,7 +375,7 @@ def main() -> int:
         return 0
     if args.deliver:
         deliver_now(args.title, args.subtitle, args.body, args.event_type, args.project,
-                    args.conversation_id, args.chat_id, args.skip_feishu)
+                    args.conversation_id, args.chat_id, args.skip_feishu, args.reply_to_message_id, args.force_feishu)
     else:
         handle_hook()
     return 0

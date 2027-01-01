@@ -9,15 +9,18 @@ import hmac
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 from typing import Any, Dict, Optional
 from urllib import error, parse, request
 
 CONFIG_PATH = Path.home() / ".gemini" / "config" / "notify.json"
-TOKEN_CACHE_PATH = Path("/tmp/agy-feishu-token.json")
 AGY_HOME = Path.home() / ".gemini" / "antigravity-cli"
+TOKEN_CACHE_PATH = AGY_HOME / "feishu_token.json"
 MESSAGE_MAP_PATH = AGY_HOME / "feishu_msg_map.json"
+LIVE_SESSIONS_PATH = AGY_HOME / "feishu_live_sessions.json"
+INBOX_DIR = AGY_HOME / "feishu_inbox"
 DOMAINS = {"feishu": "https://open.feishu.cn", "lark": "https://open.larksuite.com"}
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -281,3 +284,57 @@ def record_message_route(message_id, info) -> None:
 def lookup_message_route(message_id) -> Dict[str, Any]:
     info = read_json(MESSAGE_MAP_PATH).get(message_id)
     return info if isinstance(info, dict) else {}
+
+
+def record_live_session(conversation_id, agy_pid, ancestor_pids, project_root) -> None:
+    with json_lock(LIVE_SESSIONS_PATH):
+        sessions = read_json(LIVE_SESSIONS_PATH)
+        # A TUI can switch conversations without changing its process ID.
+        sessions = {key: info for key, info in sessions.items()
+                    if key != conversation_id and isinstance(info, dict) and info.get("agy_pid") != agy_pid}
+        sessions[conversation_id] = {"agy_pid": agy_pid, "ancestor_pids": list(ancestor_pids),
+                                     "project_root": str(project_root), "updated_at": time.time()}
+        atomic_write_json(LIVE_SESSIONS_PATH, dict(list(sessions.items())[-100:]))
+
+
+def lookup_live_session(conversation_id) -> Dict[str, Any]:
+    info = read_json(LIVE_SESSIONS_PATH).get(conversation_id)
+    return info if isinstance(info, dict) else {}
+
+
+def discover_ancestor_pids(max_hops=8):
+    """Discover the nearest Agy process and its enclosing terminal shell."""
+    agy_pid = None
+    ancestors = []
+    if os.name != "posix":
+        return agy_pid, ancestors
+    pid = os.getpid()
+    seen = {pid}
+    for hop in range(max_hops + 1):
+        try:
+            result = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                    capture_output=True, text=True, check=True, timeout=1)
+            parent, command = result.stdout.strip().split(maxsplit=1)
+            if hop and agy_pid is None and os.path.basename(command) == "agy":
+                agy_pid = pid
+            parent_pid = int(parent)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+        if hop == max_hops or parent_pid <= 0 or parent_pid in seen:
+            break
+        ancestors.append(parent_pid)
+        seen.add(parent_pid)
+        pid = parent_pid
+    return agy_pid, ancestors
+
+
+def is_live_agy_pid(pid) -> bool:
+    if os.name != "posix" or type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        result = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
+                                capture_output=True, text=True, check=True, timeout=1)
+        return os.path.basename(result.stdout.strip()) == "agy"
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return False

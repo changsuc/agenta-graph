@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
-const { mkdtemp, mkdir, writeFile, readFile, appendFile, readdir, rm, stat, symlink } = require("node:fs/promises");
+const { mkdtemp, mkdir, writeFile, readFile, appendFile, readdir, rm, stat, symlink, utimes } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { delimiter, dirname, join, resolve } = require("node:path");
 const { test } = require("node:test");
@@ -12,6 +12,7 @@ const { readAgyTranscript, readRollout } = require("../out/telemetry");
 const { bindWorkflow, enrichCommanders, findWorkflowNodeLine, inferWorkflow, layoutWorkflow, readWorkflow, resolveGraphFocus } = require("../out/workflow");
 const { deliverExternalNotification, detectSessionTransitions, notifySettingsView, readNotifyConfig, resolveCommanderFeishuState, sendFeishuTestNotification, sessionStatuses, setNotifyEnabled, unreadKey, updateFeishuBinding, updateNotifyConfig } = require("../out/notify");
 const { FeishuBridgeManager } = require("../out/feishuBridge");
+const { FeishuTerminalInjector } = require("../out/terminalInjector");
 const { closeManagedProject, normalizeManagedProjects, openManagedProject, resolveActiveRoots } = require("../out/projects");
 const { defaultUiSettings, mergeUiSettings, normalizeUiSettings } = require("../out/settings");
 const { addTodo, deleteTodo, readTodos, sortTodos, toggleTodoDone, updateTodo } = require("../out/todo");
@@ -21,6 +22,103 @@ const minute = n => "2026-01-01T00:" + String(n).padStart(2, "0") + ":00.000Z";
 const jsonl = records => records.map(record => JSON.stringify(record)).join("\n") + "\n";
 const row = (n, type, payload) => ({ timestamp: minute(n), type, payload });
 const task = (n, type, turn_id, extra) => row(n, "event_msg", { type, turn_id, ...extra });
+
+async function injectionFixture(t, overrides = {}) {
+  const inboxDir = await mkdtemp(join(tmpdir(), "feishu-inbox-test-"));
+  t.after(() => rm(inboxDir, { recursive: true, force: true }));
+  const req = { id: "request", conversation_id: "conversation", agy_pid: 123, ancestor_pids: [123, 456],
+    text: "  2\r\nContinue\n\nwith this  ", created_at: Date.now() / 1000, ...overrides };
+  const requestPath = join(inboxDir, `${req.id}.json`);
+  const ackPath = join(inboxDir, `${req.id}.ack.json`);
+  await writeFile(requestPath, JSON.stringify(req), { mode: 0o600 });
+  return { inboxDir, req, requestPath, ackPath };
+}
+
+test("Feishu terminal injector claims matching PID, pastes text, then submits and acknowledges", async t => {
+  const { inboxDir, ackPath } = await injectionFixture(t);
+  const calls = [];
+  const terminal = { name: "Commander", processId: Promise.resolve(456), sendText: (...args) => calls.push(args) };
+  const injector = new FeishuTerminalInjector({ inboxDir, getTerminals: () => [terminal], delayFn: async ms => {
+    calls.push(ms);
+    assert.deepEqual(await readdir(inboxDir), ["request.claimed"]);
+    assert.equal((await stat(join(inboxDir, "request.claimed"))).mode & 0o777, 0o600);
+  } });
+  t.after(() => injector.dispose());
+  await injector.sweep();
+  assert.deepEqual(calls, [["2 Continue with this", false], 120, ["", true]]);
+  assert.deepEqual(JSON.parse(await readFile(ackPath, "utf8")), { ok: true, terminalName: "Commander", pid: 456 });
+  assert.deepEqual(await readdir(inboxDir), ["request.ack.json"]);
+  assert.equal((await stat(ackPath)).mode & 0o777, 0o600);
+  assert.equal((await stat(inboxDir)).mode & 0o777, 0o700);
+});
+
+test("Feishu terminal injector leaves another window's request untouched", async t => {
+  const { inboxDir, requestPath, req } = await injectionFixture(t);
+  const before = await stat(requestPath);
+  const injector = new FeishuTerminalInjector({ inboxDir, getTerminals: () => [
+    { name: "Other", processId: Promise.resolve(999), sendText: () => assert.fail("wrong terminal") },
+    { name: "Unavailable", processId: Promise.resolve(undefined), sendText: () => assert.fail("unknown PID") },
+    { name: "Wrong type", processId: Promise.resolve("456"), sendText: () => assert.fail("non-integer PID") },
+  ] });
+  t.after(() => injector.dispose());
+  await injector.sweep();
+  assert.deepEqual(JSON.parse(await readFile(requestPath, "utf8")), req);
+  assert.equal((await stat(requestPath)).mtimeMs, before.mtimeMs);
+  assert.deepEqual(await readdir(inboxDir), ["request.json"]);
+});
+
+test("Feishu terminal injector removes expired requests and abandoned protocol files", async t => {
+  const { inboxDir } = await injectionFixture(t, { created_at: Date.now() / 1000 - 16 });
+  for (const name of ["old.claimed", "old.ack.json", "old.ack.json.tmp"]) {
+    const path = join(inboxDir, name);
+    await writeFile(path, "{}");
+    const expired = new Date(Date.now() - 61_000);
+    await utimes(path, expired, expired);
+  }
+  const injector = new FeishuTerminalInjector({ inboxDir, getTerminals: () => [
+    { name: "Commander", processId: Promise.resolve(456), sendText: () => assert.fail("expired request") },
+  ] });
+  t.after(() => injector.dispose());
+  await injector.sweep();
+  assert.deepEqual(await readdir(inboxDir), []);
+});
+
+test("Feishu terminal injector resolves multi-window atomic rename races exactly once", async t => {
+  const { inboxDir, ackPath } = await injectionFixture(t);
+  const calls = [];
+  let arrivals = 0;
+  let release;
+  const bothReady = new Promise(resolve => { release = resolve; });
+  const injectors = ["First", "Second"].map(name => new FeishuTerminalInjector({
+    inboxDir, delayFn: async () => {}, getTerminals: () => {
+      arrivals += 1;
+      if (arrivals === 2) release(456);
+      return [{ name, processId: bothReady, sendText: (...args) => calls.push([name, ...args]) }];
+    },
+  }));
+  t.after(() => injectors.forEach(injector => injector.dispose()));
+  await Promise.all(injectors.map(injector => injector.sweep()));
+  assert.equal(arrivals, 2);
+  assert.equal(calls.length, 2);
+  const winner = calls[0][0];
+  assert.deepEqual(calls, [[winner, "2 Continue with this", false], [winner, "", true]]);
+  assert.deepEqual(JSON.parse(await readFile(ackPath, "utf8")), { ok: true, terminalName: winner, pid: 456 });
+  assert.deepEqual(await readdir(inboxDir), ["request.ack.json"]);
+});
+
+test("Feishu terminal injector acknowledges a send failure and disposes cleanly", async t => {
+  const { inboxDir, ackPath, requestPath, req } = await injectionFixture(t);
+  const injector = new FeishuTerminalInjector({ inboxDir, getTerminals: () => [
+    { name: "Closed", processId: Promise.resolve(456), sendText: () => { throw new Error("terminal closed"); } },
+  ] });
+  t.after(() => injector.dispose());
+  await injector.sweep();
+  assert.deepEqual(JSON.parse(await readFile(ackPath, "utf8")), { ok: false, terminalName: "Closed", pid: 456, error: "terminal closed" });
+  injector.dispose();
+  await writeFile(requestPath, JSON.stringify(req));
+  await injector.sweep();
+  assert.deepEqual(JSON.parse(await readFile(requestPath, "utf8")), req);
+});
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "agy-codex-graph-test-"));

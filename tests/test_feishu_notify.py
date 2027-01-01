@@ -47,13 +47,15 @@ class FeishuTests(unittest.TestCase):
             (client, "CONFIG_PATH", self.root / "notify.json"),
             (client, "TOKEN_CACHE_PATH", self.root / "token.json"),
             (client, "MESSAGE_MAP_PATH", self.root / "messages.json"),
+            (client, "LIVE_SESSIONS_PATH", self.root / "live.json"),
+            (client, "INBOX_DIR", self.root / "inbox"),
             (notify, "STATE_DIR", self.root / "state"),
             (bridge, "AGY_HOME", self.root / "agy"),
             (bridge, "STATUS_PATH", self.root / "status.json"),
             (bridge, "CHAT_TARGETS_PATH", self.root / "targets.json"),
         ):
             self.start_patch(patch.object(module, attr, value))
-        self.start_patch(patch.dict(os.environ, {"FEISHU_WEBHOOK_URL": ""}))
+        self.start_patch(patch.dict(os.environ, {"FEISHU_WEBHOOK_URL": "", "AGY_FEISHU_BRIDGE_EXEC": ""}))
         self.network = self.start_patch(patch.object(client.request, "urlopen", side_effect=AssertionError("Network forbidden")))
         self.save_config()
 
@@ -217,6 +219,95 @@ class FeishuTests(unittest.TestCase):
         for i in range(10):
             self.assertEqual(client.lookup_message_route(f"thread-{i}"), self.target)
 
+    def test_discover_ancestor_pids_nearest_agy_and_failures(self):
+        rows = {100: " 90 python3\n", 90: " 80 /opt/bin/agy\n", 80: " 70 agy\n",
+                70: " 1 /bin/zsh\n", 1: " 0 launchd\n"}
+        with patch.object(client.os, "getpid", return_value=100), \
+             patch.object(client.subprocess, "run", side_effect=lambda args, **kwargs:
+                          SimpleNamespace(stdout=rows[int(args[-1])])) as run:
+            self.assertEqual(client.discover_ancestor_pids(), (90, [90, 80, 70, 1]))
+            self.assertEqual(run.call_args_list[0].args[0], ["ps", "-o", "ppid=,comm=", "-p", "100"])
+            self.assertEqual(client.discover_ancestor_pids(max_hops=1), (90, [90]))
+            run.side_effect = OSError("ps unavailable")
+            self.assertEqual(client.discover_ancestor_pids(), (None, []))
+            run.side_effect = None
+            run.return_value = SimpleNamespace(stdout="malformed")
+            self.assertEqual(client.discover_ancestor_pids(), (None, []))
+
+    def test_is_live_agy_pid_requires_matching_command(self):
+        with patch.object(client.os, "kill") as kill, \
+             patch.object(client.subprocess, "run", return_value=SimpleNamespace(stdout="/opt/bin/agy\n")) as run:
+            self.assertTrue(client.is_live_agy_pid(123))
+            kill.assert_called_once_with(123, 0)
+            self.assertEqual(run.call_args.args[0], ["ps", "-p", "123", "-o", "comm="])
+            for command in ("agy", "/bin/zsh", "agy-other"):
+                run.return_value.stdout = command
+                self.assertEqual(client.is_live_agy_pid(123), command == "agy")
+            kill.side_effect = ProcessLookupError()
+            run.reset_mock()
+            self.assertFalse(client.is_live_agy_pid(123))
+            run.assert_not_called()
+            for invalid in (None, 0, -1, "123", True):
+                self.assertFalse(client.is_live_agy_pid(invalid))
+
+    def test_live_session_registry_lru_permissions_and_concurrent_writes(self):
+        for i in range(100):
+            client.record_live_session(str(i), i + 100, [i + 100, 50], str(self.project))
+        client.record_live_session("0", 100, [100, 50], self.project)
+        client.record_live_session("new", 999, [999, 50], self.project)
+        self.assertEqual(len(client.read_json(client.LIVE_SESSIONS_PATH)), 100)
+        self.assertEqual(client.lookup_live_session("1"), {})
+        self.assertEqual(client.lookup_live_session("0")["ancestor_pids"], [100, 50])
+        self.assertEqual(client.lookup_live_session("new")["project_root"], str(self.project))
+        self.assert_private(client.LIVE_SESSIONS_PATH)
+        self.assert_private(client.LIVE_SESSIONS_PATH.with_suffix(".json.lock"))
+        workers = [threading.Thread(target=client.record_live_session,
+                                    args=(f"thread-{i}", 2000 + i, [2000 + i, 50], self.project)) for i in range(10)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        for i in range(10):
+            self.assertEqual(client.lookup_live_session(f"thread-{i}")["agy_pid"], 2000 + i)
+        client.record_live_session("switched", 999, [999, 50], self.project)
+        self.assertEqual(client.lookup_live_session("new"), {})
+        self.assertEqual(client.lookup_live_session("switched")["agy_pid"], 999)
+
+    def test_try_inject_success_and_failed_ack(self):
+        client.record_live_session(self.conv, 123, [123, 456], self.project)
+        for ok in (True, False):
+            def acknowledge(_):
+                paths = list(client.INBOX_DIR.glob("*.json"))
+                self.assertEqual(len(paths), 1)
+                request = client.read_json(paths[0])
+                self.assertEqual(request["id"], paths[0].stem)
+                self.assertEqual(request["conversation_id"], self.conv)
+                self.assertEqual(request["agy_pid"], 123)
+                self.assertEqual(request["ancestor_pids"], [123, 456])
+                self.assertEqual(request["text"], "2\nContinue")
+                self.assert_private(paths[0])
+                self.assertEqual(stat.S_IMODE(client.INBOX_DIR.stat().st_mode), 0o700)
+                paths[0].unlink()
+                client.atomic_write_json(client.INBOX_DIR / f"{request['id']}.ack.json",
+                                         {"ok": ok, "terminalName": "Commander", "error": "" if ok else "closed"})
+            with patch.object(client, "is_live_agy_pid", return_value=True), \
+                 patch.object(bridge.time, "sleep", side_effect=acknowledge):
+                result = bridge.try_inject_live_terminal(self.conv, "2\nContinue")
+            self.assertEqual(result, {"injected": ok, "terminal_name": "Commander", "error": "" if ok else "closed",
+                                      "live_elsewhere": False})
+            self.assertEqual(list(client.INBOX_DIR.iterdir()), [])
+
+    def test_try_inject_timeout_and_dead_pid(self):
+        client.record_live_session(self.conv, 123, [123, 456], self.project)
+        with patch.object(client, "is_live_agy_pid", return_value=False):
+            self.assertEqual(bridge.try_inject_live_terminal(self.conv, "Hello"),
+                             {"injected": False, "live_elsewhere": False})
+        self.assertFalse(client.INBOX_DIR.exists())
+        with patch.object(client, "is_live_agy_pid", return_value=True):
+            self.assertEqual(bridge.try_inject_live_terminal(self.conv, "Hello", timeout_sec=0.01),
+                             {"injected": False, "live_elsewhere": True})
+        self.assertEqual(list(client.INBOX_DIR.iterdir()), [])
+
     def test_notify_app_card_footer_and_map(self):
         with patch.object(client, "get_tenant_access_token", return_value="fake-token"), \
              patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "example-message"}) as send:
@@ -254,6 +345,100 @@ class FeishuTests(unittest.TestCase):
             self.assertEqual(body, "Which?\n- One\n- Two\n- Three")
             self.assertEqual((event, project, conv), ("question", str(self.project), self.conv))
             self.assertGreater(notify.load_state(self.conv)["notified_ask_at"], 0)
+
+    def test_live_hook_registration_and_bridge_guard(self):
+        with patch.object(client, "discover_ancestor_pids", return_value=(123, [123, 456])) as discover, \
+             patch.object(notify, "spawn_delivery"):
+            for event in ("PreInvocation", "PreToolUse", "Stop"):
+                self.hook(event)
+                self.assertEqual(client.lookup_live_session(self.conv)["agy_pid"], 123)
+                self.assertEqual(client.lookup_live_session(self.conv)["project_root"], str(self.project))
+            self.assertEqual(discover.call_count, 3)
+            with patch.dict(os.environ, {"AGY_FEISHU_BRIDGE_EXEC": "1"}):
+                for event in ("PreInvocation", "PreToolUse", "Stop"):
+                    self.hook(event)
+            for conv in ("", "default"):
+                self.hook("PreInvocation", conversationId=conv)
+            self.assertEqual(discover.call_count, 3)
+
+    def test_forced_stop_delivers_once_even_for_short_turn_and_disabled_event(self):
+        self.cfg["feishu"]["notify_events"]["turn_done"] = False
+        self.save_config()
+        notify.update_state(self.conv, started_at=time.time(), feishu_force_reply_once=True,
+                            feishu_force_reply_at=time.time(), feishu_reply_message_id="om_incoming",
+                            feishu_reply_chat_id="incoming-chat", bridge_reply_at=time.time())
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="Done"):
+            self.hook("Stop", fullyIdle=False)
+            spawn.assert_not_called()
+            self.assertTrue(notify.load_state(self.conv)["feishu_force_reply_once"])
+            self.hook("Stop")
+            self.assertEqual(spawn.call_args.args[2:4], ("Done", "turn_done"))
+            self.assertFalse(spawn.call_args.args[-1])
+            self.assertEqual(spawn.call_args.kwargs, {"chat_id": "incoming-chat", "reply_to_message_id": "om_incoming",
+                                                     "force_feishu": True})
+            self.hook("Stop")
+            spawn.assert_called_once()
+        state = notify.load_state(self.conv)
+        self.assertFalse(state["feishu_force_reply_once"])
+        self.assertEqual(state["feishu_reply_message_id"], "")
+        self.assertEqual(state["feishu_reply_chat_id"], "")
+
+    def test_force_reply_expiry_cancel_and_error(self):
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="Done"):
+            notify.update_state(self.conv, feishu_force_reply_once=True, feishu_force_reply_at=time.time() - 1801)
+            self.hook("Stop")
+            spawn.assert_not_called()
+            notify.update_state(self.conv, feishu_force_reply_once=True, feishu_force_reply_at=time.time(), feishu_reply_message_id="om_incoming")
+            self.hook("Stop", terminationReason="USER_CANCELED")
+            spawn.assert_not_called()
+            self.assertFalse(notify.load_state(self.conv)["feishu_force_reply_once"])
+            notify.update_state(self.conv, feishu_force_reply_once=True, feishu_force_reply_at=time.time(), feishu_reply_message_id="om_incoming")
+            with patch.dict(os.environ, {"AGY_FEISHU_BRIDGE_EXEC": "1"}):
+                self.hook("Stop")
+            spawn.assert_not_called()
+            self.hook("Stop", terminationReason="ERROR", error="Failed")
+            self.assertEqual(spawn.call_args.args[3], "error")
+            self.assertTrue(spawn.call_args.kwargs["force_feishu"])
+
+    def test_deliver_cli_reply_force_and_fallback(self):
+        self.cfg["macos"]["enabled"] = True
+        self.cfg["feishu"]["notify_events"]["turn_done"] = False
+        self.save_config()
+        body = "First line\n" + "x" * 900
+        args = ["notify_user.py", "--deliver", "--title", "Title", "--body", body, "--project", str(self.project),
+                "--conversation-id", self.conv, "--chat-id", "other-chat", "--reply-to-message-id", "om_incoming", "--force-feishu"]
+        with patch.object(sys, "argv", args), patch.object(notify, "send_macos") as mac, \
+             patch.object(client, "get_tenant_access_token", return_value="fake-token"), \
+             patch.object(client, "reply_app_message", return_value={"ok": True, "message_id": "om_reply"}) as reply, \
+             patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "om_fallback"}) as send:
+            self.assertEqual(notify.main(), 0)
+            token, message, card, msg_type, domain = reply.call_args.args
+            self.assertEqual((token, message, msg_type, domain), ("fake-token", "om_incoming", "interactive", "feishu"))
+            self.assertEqual(len(card["elements"][0]["content"]), 800)
+            self.assertTrue(card["elements"][0]["content"].startswith("First line\n"))
+            self.assertEqual(len(mac.call_args.args[2]), 120)
+            self.assertEqual(client.lookup_message_route("om_reply"), dict(self.target, chat_id="other-chat"))
+            send.assert_not_called()
+            reply.return_value = {"ok": False, "error": "denied"}
+            self.assertEqual(notify.main(), 0)
+            self.assertEqual(send.call_args.args[1], "other-chat")
+            self.assertEqual(client.lookup_message_route("om_fallback"), dict(self.target, chat_id="other-chat"))
+            for section, key in ((self.cfg, "enabled"), (self.cfg["feishu"], "enabled"),
+                                 (self.cfg["feishu"]["bindings"][f"project:{self.project}"], "enabled")):
+                section[key] = False
+                self.save_config()
+                self.assertEqual(notify.main(), 0)
+                section[key] = True
+            self.assertEqual(reply.call_count, 2)
+            send.assert_called_once()
+        with patch.object(notify.subprocess, "Popen") as popen:
+            notify.spawn_delivery("Title", "Sub", "Body", chat_id="other-chat", reply_to_message_id="om_incoming", force_feishu=True)
+            command = popen.call_args.args[0]
+            self.assertEqual(command[command.index("--reply-to-message-id") + 1], "om_incoming")
+            self.assertEqual(command[command.index("--chat-id") + 1], "other-chat")
+            self.assertIn("--force-feishu", command)
 
     def test_stop_event_classification_and_bridge_suppression(self):
         self.hook("PreInvocation", invocationNum=1, lastUserInput="Hello")
@@ -389,6 +574,7 @@ class FeishuTests(unittest.TestCase):
             self.assertGreater(notify.load_state(self.conv)["bridge_running_until"], time.time())
             self.assertEqual(kwargs["cwd"], str(self.project))
             self.assertEqual(kwargs["timeout"], 40)
+            self.assertEqual(kwargs["env"]["AGY_FEISHU_BRIDGE_EXEC"], "1")
             self.assertEqual(args[0][1:], ["--resume", self.conv, "-p", "Hello", "--output-format", "json"])
             return SimpleNamespace(stdout=run.stdout, stderr=run.stderr, returncode=run.returncode)
         with patch.object(bot, "reply", side_effect=[{"ok": True, "message_id": "ack"}, {"ok": True, "message_id": "reply"}] * 3) as reply, \
@@ -412,6 +598,36 @@ class FeishuTests(unittest.TestCase):
             bot.resume("message", "example-chat", self.target, "Hello", self.cfg)
             self.assertIn("正在处理", reply.call_args.args[1])
             self.assertEqual(execute.call_count, 3)
+
+    def test_resume_live_terminal_releases_busy_and_sets_reply_route(self):
+        bot = bridge.FeishuBridge(self.cfg)
+        with patch.object(bridge, "try_inject_live_terminal", return_value={"injected": True, "terminal_name": "Agy TUI"}) as inject, \
+             patch.object(bridge.subprocess, "run") as run, \
+             patch.object(bot, "reply", return_value={"ok": True, "message_id": "om_ack"}) as reply:
+            bot.resume("om_incoming", "other-chat", self.target, "2", self.cfg)
+            inject.assert_called_once_with(self.conv, "2")
+            run.assert_not_called()
+            self.assertIn("Agy TUI", reply.call_args.args[1])
+            reply.assert_called_once()
+        state = notify.load_state(self.conv)
+        self.assertTrue(state["feishu_force_reply_once"])
+        self.assertLess(time.time() - state["feishu_force_reply_at"], 1)
+        self.assertEqual(state["feishu_reply_message_id"], "om_incoming")
+        self.assertEqual(state["feishu_reply_chat_id"], "other-chat")
+        self.assertEqual(state["bridge_running_until"], 0)
+        self.assertEqual(client.lookup_message_route("om_ack"), dict(self.target, chat_id="other-chat"))
+        self.assertNotIn(self.conv, bot.busy)
+
+    def test_resume_live_elsewhere_fallback_footer(self):
+        bot = bridge.FeishuBridge(self.cfg)
+        with patch.object(bridge, "try_inject_live_terminal", return_value={"injected": False, "live_elsewhere": True}), \
+             patch.object(bridge.subprocess, "run", return_value=SimpleNamespace(stdout="Done", stderr="", returncode=0)) as run, \
+             patch.object(bot, "reply", return_value={"ok": True, "message_id": "om_reply"}) as reply:
+            bot.resume("om_incoming", "example-chat", self.target, "Hello", self.cfg)
+            self.assertEqual(run.call_args.kwargs["env"]["AGY_FEISHU_BRIDGE_EXEC"], "1")
+            footer = reply.call_args.args[1]["elements"][-1]["elements"][0]["content"]
+            self.assertIn(f"agy -r {self.conv[:8]} 同步", footer)
+            self.assertNotIn(self.conv, bot.busy)
 
     def test_timeout_releases_busy_and_sends_error_card(self):
         bot = bridge.FeishuBridge(self.cfg)

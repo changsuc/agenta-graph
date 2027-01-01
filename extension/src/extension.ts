@@ -11,6 +11,7 @@ import { autoStartBridge, getBridgeStatus, installBridgeDeps, restartBridge, sta
 import { closeManagedProject, ManagedProjectsState, normalizeManagedProjects, openManagedProject, renameManagedProject, resolveActiveRoots } from "./projects";
 import { defaultUiSettings, mergeUiSettings, normalizeUiSettings, UiSettings } from "./settings";
 import { object } from "./telemetry";
+import { startTerminalInjector } from "./terminalInjector";
 import { addTodo, deleteTodo, isTodoPriority, isTodoStatus, sortTodos, TodoItem, toggleTodoDone, updateTodo } from "./todo";
 import { findWorkflowNodeLine, GraphFocus, layoutWorkflow, resolveGraphFocus, WorkflowOrder } from "./workflow";
 
@@ -1014,7 +1015,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   context.subscriptions.push(
-    sessions, todosView, tree, todoTree,
+    sessions, todosView, tree, todoTree, startTerminalInjector(),
     vscode.commands.registerCommand(openCommand, openGraph),
     vscode.commands.registerCommand(refreshCommand, () => refresh(true)),
     vscode.commands.registerCommand(openProjectCommand, promptOpenProject),
