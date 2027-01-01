@@ -120,6 +120,23 @@ test("Feishu terminal injector acknowledges a send failure and disposes cleanly"
   assert.deepEqual(JSON.parse(await readFile(requestPath, "utf8")), req);
 });
 
+test("Feishu terminal injector does not deadlock on unfocused terminals with pending processId", async t => {
+  const { inboxDir, ackPath } = await injectionFixture(t);
+  const calls = [];
+  const hungTerminal = { name: "RevivedUnfocused", processId: new Promise(() => {}), sendText: () => assert.fail("hung terminal") };
+  const liveTerminal = { name: "LiveAgy", processId: Promise.resolve(456), sendText: (...args) => calls.push(args) };
+  const injector = new FeishuTerminalInjector({
+    inboxDir,
+    pidTimeoutMs: 30,
+    delayFn: async () => {},
+    getTerminals: () => [hungTerminal, liveTerminal],
+  });
+  t.after(() => injector.dispose());
+  await injector.sweep();
+  assert.deepEqual(calls, [["2 Continue with this", false], ["", true]]);
+  assert.deepEqual(JSON.parse(await readFile(ackPath, "utf8")), { ok: true, terminalName: "LiveAgy", pid: 456 });
+});
+
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "agy-codex-graph-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

@@ -16,6 +16,7 @@ interface InjectorOptions {
   inboxDir: string;
   getTerminals: () => readonly Terminal[];
   delayFn?: (ms: number) => PromiseLike<void>;
+  pidTimeoutMs?: number;
 }
 
 interface InjectionRequest {
@@ -47,9 +48,26 @@ async function writeAck(path: string, ack: object): Promise<void> {
   }
 }
 
+async function resolveTerminalPid(terminal: Terminal, timeoutMs: number): Promise<number | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race<number | undefined>([
+      Promise.resolve(terminal.processId),
+      new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Watches the shared inbox and claims requests only for this window's terminals. */
 export class FeishuTerminalInjector {
   private readonly delayFn: (ms: number) => PromiseLike<void>;
+  private readonly pidTimeoutMs: number;
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setInterval>;
   private running?: Promise<void>;
@@ -57,6 +75,7 @@ export class FeishuTerminalInjector {
 
   constructor(private readonly options: InjectorOptions) {
     this.delayFn = options.delayFn ?? delay;
+    this.pidTimeoutMs = options.pidTimeoutMs ?? 250;
   }
 
   start(): this {
@@ -117,13 +136,12 @@ export class FeishuTerminalInjector {
       await remove(path);
       return;
     }
-    for (const terminal of this.options.getTerminals()) {
-      let termPid: number | undefined;
-      try {
-        termPid = await terminal.processId;
-      } catch {
-        continue;
-      }
+    const terminals = this.options.getTerminals();
+    const resolved = await Promise.all(terminals.map(async terminal => ({
+      terminal,
+      termPid: await resolveTerminalPid(terminal, this.pidTimeoutMs),
+    })));
+    for (const { terminal, termPid } of resolved) {
       if (termPid === undefined || !Number.isInteger(termPid) || !req.ancestor_pids.includes(termPid)) continue;
       if (this.disposed) return;
       if (Date.now() - req.created_at * 1000 > 15_000) {
