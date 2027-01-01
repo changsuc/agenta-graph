@@ -19,7 +19,8 @@ Dispatch Agy workers and Sub-Commanders, with native Workflow Map sessions, mode
 For **two or more independent branches requiring multiple rounds of iteration, retries, or job monitoring**, default to native `invoke_subagent(TypeName="self")` plus `drive_agy.py register-subcmd`. Use bidirectional `send_message` for low-friction, real-time questions and corrections. After a server restart, `send_message` revives the same subagent in place; retain its conversation ID and ownership.
 
 - Native `invoke_subagent` also supports one-shot research/worker fan-out; register workers with `register-subagent`.
-- Use standalone `drive_agy.py new --subcmd` only when the branch needs a heterogeneous model (e.g. Claude) or independent terminal resumption via `agy --resume`. Native models are inherit/pro/flash/flash_lite.
+- **Scientific manuscript drafting & Lens B blind review**: Default primary prose authoring/restructuring (`ccs-sci-writer`) to a **single isolated `Gemini Neon (High)` subagent** (`invoke_subagent(TypeName="self", Model="Gemini Neon (High)")`) reading ONLY the clean handoff pack (never raw `results/` logs) with one-way Pass 1→2 freeze; dispatch `ccs-sci-reviewer` Lens B to a separate fresh stateless `Gemini Neon (High)` `research` subagent blinded to raw logs, `public_naming_map.json`, and linter pass badges.
+- Use standalone `drive_agy.py new --subcmd` only when the branch needs a heterogeneous model (e.g. Claude) or independent terminal resumption via `agy --resume`. Native `invoke_subagent` supports standard tiers (`inherit`/`pro`/`flash`/`flash_lite`) as well as explicit Gemini tier names when routed by `GEMINI.md` / skills.
 - Use `drive-codex` for Codex implementation or independent cross-model auditing.
 
 ## Core Commands (`drive_agy.py`)
