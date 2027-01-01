@@ -1407,7 +1407,7 @@ test("changes only the global notification switch, creates defaults, and preserv
     enabled: false, min_turn_seconds: 20, notify_on_question: true,
     macos: { enabled: true, sound: "Glass", activate_bundle_id: "com.microsoft.VSCode" },
     feishu: {
-      enabled: false, mode: "app", domain: "feishu", app_id: "", app_secret: "", default_chat_id: "",
+      enabled: false, mode: "app", delivery_mode: "thread", domain: "feishu", app_id: "", app_secret: "", default_chat_id: "",
       allowed_open_ids: [], auto_start_bridge: true,
       notify_events: { question: true, error: true, turn_done: true, codex_worker: false },
       bindings: {}, webhook_url: "", secret: "",
@@ -1907,6 +1907,7 @@ test("normalizes UI settings, filters workflow badges/sections by settings, and 
     feishuEnabled: true,
     feishuConfigured: true,
     feishuMode: "webhook",
+    feishuDeliveryMode: "thread",
     feishuDomain: "feishu",
     feishuAppId: "",
     feishuHasAppSecret: false,
@@ -1927,6 +1928,27 @@ test("normalizes UI settings, filters workflow badges/sections by settings, and 
   assert.equal(rawSaved.feishu.webhook_url, "https://example.invalid/hook");
   assert.equal(rawSaved.feishu.secret, "top-secret");
   assert.equal(rawSaved.min_turn_seconds, 45);
+});
+
+test("normalizes and persists the Feishu session delivery mode", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-feishu-delivery-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "notify.json");
+  for (const value of [undefined, "bad-mode", null, 123, []]) {
+    await writeFile(file, JSON.stringify({ feishu: { delivery_mode: value, future_field: true } }));
+    assert.equal(notifySettingsView(readNotifyConfig(file)).feishuDeliveryMode, "thread");
+    const normalized = updateNotifyConfig({ feishuEnabled: true }, file);
+    assert.equal(normalized.raw.feishu.delivery_mode, "thread");
+    assert.equal(normalized.raw.feishu.future_field, true);
+  }
+  for (const mode of ["card_only", "stream", "thread"]) {
+    const changed = updateNotifyConfig({ feishuDeliveryMode: mode }, file);
+    assert.equal(notifySettingsView(changed).feishuDeliveryMode, mode);
+    assert.equal(JSON.parse(await readFile(file, "utf8")).feishu.delivery_mode, mode);
+    assert.equal(updateNotifyConfig({ feishuEnabled: false }, file).raw.feishu.delivery_mode, mode);
+  }
+  updateNotifyConfig({ feishuDeliveryMode: "card_only" }, file);
+  assert.equal(updateNotifyConfig({ feishuDeliveryMode: "invalid" }, file).raw.feishu.delivery_mode, "thread");
 });
 
 test("reads spinoffs/origin from workflow.json and renders outward arrow, inline badges, and origin back-link", async t => {

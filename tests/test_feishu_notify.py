@@ -47,6 +47,7 @@ class FeishuTests(unittest.TestCase):
             (client, "CONFIG_PATH", self.root / "notify.json"),
             (client, "TOKEN_CACHE_PATH", self.root / "token.json"),
             (client, "MESSAGE_MAP_PATH", self.root / "messages.json"),
+            (client, "SESSION_THREADS_PATH", self.root / "session_threads.json"),
             (client, "LIVE_SESSIONS_PATH", self.root / "live.json"),
             (client, "INBOX_DIR", self.root / "inbox"),
             (notify, "STATE_DIR", self.root / "state"),
@@ -80,6 +81,7 @@ class FeishuTests(unittest.TestCase):
                                                                 "notify_events": {"question": False}}})
         fs = client.load_config()["feishu"]
         self.assertEqual(fs["mode"], "webhook")
+        self.assertEqual(fs["delivery_mode"], "thread")
         self.assertEqual(fs["notify_events"], {"question": False, "error": True, "turn_done": True, "codex_worker": False})
         client.CONFIG_PATH.write_text("invalid", encoding="utf-8")
         self.assertEqual(client.load_config(), client.DEFAULT_CONFIG)
@@ -88,6 +90,10 @@ class FeishuTests(unittest.TestCase):
             self.assertTrue(client.load_config()["feishu"]["enabled"])
         client.atomic_write_json(client.CONFIG_PATH, {"feishu": {"webhook_url": "https://example.invalid", "app_id": "example-app"}})
         self.assertEqual(client.load_config()["feishu"]["mode"], "app")
+        for raw, expected in (("thread", "thread"), ("card_only", "card_only"), ("stream", "stream"),
+                              ("invalid", "thread"), (None, "thread"), ([], "thread")):
+            client.atomic_write_json(client.CONFIG_PATH, {"feishu": {"delivery_mode": raw}})
+            self.assertEqual(client.load_config()["feishu"]["delivery_mode"], expected)
 
     def test_routing_priority_and_muting(self):
         fs = self.cfg["feishu"]
@@ -164,6 +170,7 @@ class FeishuTests(unittest.TestCase):
 
     def test_send_card_receive_id_types_and_reply(self):
         card = client.build_card("Title", "Subtitle", "Body", "red", "Footer")
+        self.assertEqual(card["config"], {"wide_screen_mode": True, "update_multi": True})
         self.assertEqual(card["header"]["template"], "red")
         self.assertIn("Footer", json.dumps(card))
         success = {"code": 0, "data": {"message_id": "example-message"}}
@@ -190,6 +197,202 @@ class FeishuTests(unittest.TestCase):
             self.assertIn("denied", client.send_app_card("fake-token", "example-chat", card)["error"])
             self.assertFalse(client.reply_app_message("fake-token", "example-message", "Hello")["ok"])
         self.assertFalse(client.send_app_card("fake-token", "user:", card)["ok"])
+
+    def test_session_anchor_card_history_and_footer(self):
+        history = [f"12:00 ✅ Event {i}" for i in range(7)]
+        card = client.build_session_anchor_card("Title", "Sub", "Body", "orange", history, "Footer")
+        self.assertEqual(card["config"], {"wide_screen_mode": True, "update_multi": True})
+        self.assertEqual(card["header"]["template"], "orange")
+        self.assertEqual(card["elements"], [
+            {"tag": "markdown", "content": "**Sub**\nBody"},
+            {"tag": "hr"},
+            {"tag": "markdown", "content": "**最近动态**\n" + "\n".join(f"- {line}" for line in history[-5:])},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": "Footer"}]},
+        ])
+        for single_history in (None, [], history[:1]):
+            single = client.build_session_anchor_card("T", "", "B", history=single_history)
+            self.assertEqual(single["elements"], [{"tag": "markdown", "content": "B"}])
+
+    def test_update_app_card_http_patch(self):
+        response = self.network.return_value.__enter__.return_value
+        response.read.return_value = b'{"code":0,"data":{}}'
+        self.network.side_effect = None
+        card = client.build_card("Title", "Sub", "Body")
+        self.assertEqual(client.update_app_card("fake-token", "message/id", card, "lark"),
+                         {"ok": True, "message_id": "message/id"})
+        req = self.network.call_args.args[0]
+        self.assertEqual(req.get_method(), "PATCH")
+        self.assertEqual(req.full_url, "https://open.larksuite.com/open-apis/im/v1/messages/message%2Fid")
+        self.assertEqual(req.get_header("Authorization"), "Bearer fake-token")
+        self.assertEqual(json.loads(json.loads(req.data)["content"]), card)
+        self.assertEqual(set(json.loads(req.data)), {"content"})
+        response.read.return_value = b'{"code":42,"msg":"expired"}'
+        self.assertIn("expired", client.update_app_card("fake-token", "message/id", card)["error"])
+
+    def test_threaded_reply_payload_and_fallback(self):
+        success = {"code": 0, "data": {"message_id": "reply"}}
+        rejected = {"code": 42, "msg": "thread unavailable"}
+        with patch.object(client, "_post_json", return_value=success) as post:
+            self.assertEqual(client.reply_app_message_threaded("fake-token", "root", "Hello"),
+                             {"ok": True, "message_id": "reply"})
+            post.assert_called_once()
+            self.assertTrue(post.call_args.args[1]["reply_in_thread"])
+            post.reset_mock()
+            post.side_effect = [rejected, success]
+            card = client.build_card("T", "S", "B")
+            self.assertTrue(client.reply_app_message_threaded("fake-token", "root", card, "interactive", "lark")["ok"])
+            first, second = [call.args for call in post.call_args_list]
+            self.assertTrue(first[1]["reply_in_thread"])
+            self.assertNotIn("reply_in_thread", second[1])
+            self.assertEqual(first[0], second[0])
+            self.assertEqual(json.loads(second[1]["content"]), card)
+            post.reset_mock()
+            post.side_effect = [rejected, rejected]
+            self.assertFalse(client.reply_app_message_threaded("fake-token", "root", "Hello")["ok"])
+            self.assertEqual(post.call_count, 2)
+
+    def deliver_session(self, event_type="turn_done", body="Body", chat_id="example-chat", conversation_id=None,
+                        reply_to_message_id="", force_feishu=False):
+        return client.deliver_session_card(
+            self.cfg, "fake-token", chat_id, conversation_id or self.conv, str(self.project),
+            "cmd-3", "Research", "Title", "Subtitle", body, notify.EVENT_TEMPLATES[event_type],
+            event_type, client.commander_footer("cmd-3", self.conv, threaded=True),
+            reply_to_message_id, force_feishu)
+
+    def test_session_thread_default_routine_urgent_and_recreate(self):
+        self.cfg["feishu"].pop("delivery_mode")
+        with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "root"}) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True, "message_id": "root"}) as update, \
+             patch.object(client, "reply_app_message_threaded", return_value={"ok": True, "message_id": "thread-reply"}) as reply:
+            first = self.deliver_session("question", "First?")
+            self.assertEqual(first, {"ok": True, "root_message_id": "root", "message_id": "root"})
+            send.assert_called_once()
+            update.assert_not_called()
+            reply.assert_not_called()
+            root_route = dict(self.target, chat_id="example-chat")
+            self.assertEqual(client.lookup_message_route("root"), root_route)
+            self.assertIn("点开话题直接回复", send.call_args.args[2]["elements"][-1]["elements"][0]["content"])
+            for event in ("turn_done", "codex_worker"):
+                self.assertEqual(self.deliver_session(event)["message_id"], "root")
+            self.assertEqual(update.call_count, 2)
+            send.assert_called_once()
+            reply.assert_not_called()
+            for event, forced, explicit in (("question", False, ""), ("error", False, ""),
+                                            ("turn_done", True, "user-reply")):
+                result = self.deliver_session(event, body="x" * 99 + "\nextra", force_feishu=forced,
+                                              reply_to_message_id=explicit)
+                self.assertEqual(result, {"ok": True, "root_message_id": "root", "message_id": "thread-reply"})
+                self.assertEqual(reply.call_args.args[1], "root")
+                self.assertEqual(reply.call_args.args[3], "interactive")
+                self.assertEqual(client.lookup_message_route("thread-reply"), root_route)
+            self.assertEqual(reply.call_count, 3)
+            self.assertEqual(update.call_count, 5)
+            history = client.get_session_thread("example-chat", self.conv)["history"]
+            self.assertEqual(len(history), 5)
+            self.assertRegex(history[-1], r"^\d\d:\d\d ✅ 完成 · x+…$")
+            self.assertEqual(len(history[-1].split(" · ")[1]), 80)
+            self.assertEqual(update.call_args.args[2]["elements"][2]["content"].count("\n- "), 5)
+            self.assertNotIn("First?", "\n".join(history))
+            update.return_value = {"ok": False, "error": "message expired"}
+            send.return_value = {"ok": True, "message_id": "new-root"}
+            recreated = self.deliver_session()
+            self.assertEqual(recreated, {"ok": True, "root_message_id": "new-root", "message_id": "new-root"})
+            self.assertEqual(client.get_session_thread("example-chat", self.conv)["root_message_id"], "new-root")
+            self.assertEqual(client.lookup_message_route("new-root"), root_route)
+            self.assertEqual(client.lookup_message_route("root"), root_route)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(reply.call_count, 3)
+            send.return_value = {"ok": False, "error": "send denied"}
+            saved = client.get_session_thread("example-chat", self.conv)
+            self.assertEqual(self.deliver_session(), {"ok": False, "error": "send denied"})
+            self.assertEqual(client.get_session_thread("example-chat", self.conv), saved)
+
+    def test_first_session_event_no_double_send_and_card_only_non_threaded(self):
+        with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "root"}) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
+             patch.object(client, "reply_app_message_threaded", return_value={"ok": True, "message_id": "thread-reply"}) as threaded_reply, \
+             patch.object(client, "reply_app_message", return_value={"ok": True, "message_id": "plain-reply"}) as plain_reply:
+            # First event creates the root anchor without double-sending a reply.
+            self.assertEqual(self.deliver_session("error", reply_to_message_id="incoming")["message_id"], "root")
+            send.assert_called_once()
+            threaded_reply.assert_not_called()
+            plain_reply.assert_not_called()
+            self.cfg["feishu"]["delivery_mode"] = "card_only"
+            for event in ("question", "error", "turn_done", "codex_worker"):
+                self.assertEqual(self.deliver_session(event)["message_id"], "root")
+            self.assertEqual(update.call_count, 4)
+            send.assert_called_once()
+            threaded_reply.assert_not_called()
+            plain_reply.assert_not_called()
+            # Forced reply in card_only uses non-threaded reply_app_message (not threaded).
+            self.assertEqual(self.deliver_session("turn_done", force_feishu=True,
+                                                  reply_to_message_id="incoming")["message_id"], "plain-reply")
+            self.assertEqual(plain_reply.call_args.args[1], "incoming")
+            self.assertEqual(plain_reply.call_count, 1)
+            threaded_reply.assert_not_called()
+            self.assertEqual(update.call_count, 5)
+            # Brand-new anchor in another chat does NOT double-send even with force_feishu.
+            self.assertEqual(self.deliver_session("turn_done", chat_id="other-chat", force_feishu=True)["message_id"], "root")
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(plain_reply.call_count, 1)
+
+    def test_stream_sends_standalone_or_legacy_reply(self):
+        self.cfg["feishu"]["delivery_mode"] = "stream"
+        with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "standalone"}) as send, \
+             patch.object(client, "reply_app_message", return_value={"ok": True, "message_id": "reply"}) as reply, \
+             patch.object(client, "update_app_card") as update, patch.object(client, "reply_app_message_threaded") as threaded:
+            for event in ("turn_done", "question", "error", "codex_worker"):
+                self.assertEqual(self.deliver_session(event)["message_id"], "standalone")
+            self.assertEqual(send.call_count, 4)
+            self.assertEqual(self.deliver_session("turn_done", reply_to_message_id="incoming")["message_id"], "reply")
+            self.assertEqual(reply.call_args.args[1], "incoming")
+            self.assertEqual(client.lookup_message_route("reply"), dict(self.target, chat_id="example-chat"))
+            reply.return_value = {"ok": False, "error": "denied"}
+            self.assertEqual(self.deliver_session("error", reply_to_message_id="incoming")["message_id"], "standalone")
+            self.assertEqual(send.call_count, 5)
+            update.assert_not_called()
+            threaded.assert_not_called()
+            self.assertFalse(client.SESSION_THREADS_PATH.exists())
+
+    def test_session_store_cap_isolation_and_concurrent_delivery(self):
+        client.atomic_write_json(client.SESSION_THREADS_PATH, {
+            f"chat::{i}": {"root_message_id": str(i), "history": []} for i in range(200)
+        })
+        client.save_session_thread("chat", "0", {"root_message_id": "updated", "history": []})
+        client.save_session_thread("chat", "new", {"root_message_id": "new", "history": []})
+        self.assertEqual(len(client.read_json(client.SESSION_THREADS_PATH)), 200)
+        self.assertEqual(client.get_session_thread("chat", "1"), {})
+        self.assertEqual(client.get_session_thread("chat", "0")["root_message_id"], "updated")
+        self.assert_private(client.SESSION_THREADS_PATH)
+        self.assert_private(client.SESSION_THREADS_PATH.with_suffix(".json.lock"))
+        barrier = threading.Barrier(6)
+        results = []
+
+        def deliver(i):
+            barrier.wait()
+            results.append(self.deliver_session(body=f"Event {i}"))
+
+        with patch.object(client, "send_app_card", side_effect=[
+            {"ok": True, "message_id": "root"}, {"ok": True, "message_id": "other-root"},
+            {"ok": True, "message_id": "other-conversation-root"}]) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update:
+            workers = [threading.Thread(target=deliver, args=(i,)) for i in range(6)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+            self.assertEqual(len(results), 6)
+            self.assertTrue(all(result["root_message_id"] == "root" for result in results))
+            send.assert_called_once()
+            self.assertEqual(update.call_count, 5)
+            history = client.get_session_thread("example-chat", self.conv)["history"]
+            self.assertEqual(len(history), 5)
+            self.assertEqual(len(set(history)), 5)
+            self.assertEqual(self.deliver_session(chat_id="other-chat")["root_message_id"], "other-root")
+            self.assertEqual(self.deliver_session(conversation_id="other-conversation")["root_message_id"],
+                             "other-conversation-root")
+            self.assertEqual(client.get_session_thread("example-chat", self.conv)["root_message_id"], "root")
 
     def test_webhook_signed_payload_and_error(self):
         with patch.object(client, "_post_json", return_value={"StatusCode": 0}) as post:
@@ -321,6 +524,34 @@ class FeishuTests(unittest.TestCase):
             self.assertFalse(notify.deliver_feishu(self.cfg, "T", "S", "B", "error")["ok"])
             send.assert_called_once()
 
+    def test_notify_thread_forced_reply_and_direct_test_card(self):
+        self.cfg["feishu"]["delivery_mode"] = "thread"
+        self.cfg["feishu"]["notify_events"]["turn_done"] = False
+        with patch.object(client, "get_tenant_access_token", return_value="fake-token"), \
+             patch.object(client, "send_app_card", side_effect=[
+                 {"ok": True, "message_id": "root"}, {"ok": True, "message_id": "test-card"}]) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
+             patch.object(client, "reply_app_message_threaded", return_value={"ok": True, "message_id": "reply"}) as reply:
+            result = notify.deliver_feishu(self.cfg, "T", "S", "First", "turn_done", str(self.project), self.conv,
+                                           "other-chat", "incoming", force_feishu=True)
+            self.assertEqual(result["root_message_id"], "root")
+            self.assertEqual(result["message_id"], "root")
+            self.assertEqual(send.call_args.args[1], "other-chat")
+            reply.assert_not_called()
+            result = notify.deliver_feishu(self.cfg, "T", "S", "Done", "turn_done", str(self.project), self.conv,
+                                           "other-chat", "incoming", force_feishu=True)
+            self.assertEqual(result["root_message_id"], "root")
+            self.assertEqual(result["message_id"], "reply")
+            self.assertEqual(reply.call_args.args[1], "root")
+            self.assertEqual(client.lookup_message_route("reply"), dict(self.target, chat_id="other-chat"))
+            result = notify.deliver_feishu(self.cfg, "T", "S", "Test", "test", str(self.project), self.conv,
+                                           "other-chat")
+            self.assertEqual(result, {"ok": True, "message_id": "test-card"})
+            self.assertEqual(send.call_count, 2)
+            update.assert_called_once()
+            reply.assert_called_once()
+            self.assertEqual(client.get_session_thread("other-chat", self.conv)["root_message_id"], "root")
+
     def test_notify_legacy_webhook_and_muted_route(self):
         self.cfg["feishu"].update(mode="webhook", webhook_url="https://example.invalid")
         with patch.object(client, "send_webhook_card", return_value={"ok": True}) as send:
@@ -404,6 +635,7 @@ class FeishuTests(unittest.TestCase):
 
     def test_deliver_cli_reply_force_and_fallback(self):
         self.cfg["macos"]["enabled"] = True
+        self.cfg["feishu"]["delivery_mode"] = "stream"
         self.cfg["feishu"]["notify_events"]["turn_done"] = False
         self.save_config()
         body = "First line\n" + "x" * 900
@@ -568,6 +800,7 @@ class FeishuTests(unittest.TestCase):
             resume.assert_not_called()
 
     def test_resume_success_question_error_and_busy(self):
+        self.cfg["feishu"]["delivery_mode"] = "stream"
         bot = bridge.FeishuBridge(self.cfg)
         self.cfg["feishu"]["bridge_timeout_seconds"] = 40
         def run(*args, **kwargs):
@@ -609,6 +842,7 @@ class FeishuTests(unittest.TestCase):
             run.assert_not_called()
             self.assertIn("Agy TUI", reply.call_args.args[1])
             reply.assert_called_once()
+            self.assertTrue(reply.call_args.kwargs["threaded"])
         state = notify.load_state(self.conv)
         self.assertTrue(state["feishu_force_reply_once"])
         self.assertLess(time.time() - state["feishu_force_reply_at"], 1)
@@ -619,6 +853,7 @@ class FeishuTests(unittest.TestCase):
         self.assertNotIn(self.conv, bot.busy)
 
     def test_resume_live_elsewhere_fallback_footer(self):
+        self.cfg["feishu"]["delivery_mode"] = "stream"
         bot = bridge.FeishuBridge(self.cfg)
         with patch.object(bridge, "try_inject_live_terminal", return_value={"injected": False, "live_elsewhere": True}), \
              patch.object(bridge.subprocess, "run", return_value=SimpleNamespace(stdout="Done", stderr="", returncode=0)) as run, \
@@ -630,6 +865,7 @@ class FeishuTests(unittest.TestCase):
             self.assertNotIn(self.conv, bot.busy)
 
     def test_timeout_releases_busy_and_sends_error_card(self):
+        self.cfg["feishu"]["delivery_mode"] = "stream"
         bot = bridge.FeishuBridge(self.cfg)
         with patch.object(bot, "reply", return_value={"ok": True, "message_id": "reply"}) as reply, \
              patch.object(bridge.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 600)):
@@ -637,6 +873,70 @@ class FeishuTests(unittest.TestCase):
             self.assertEqual(reply.call_args.args[1]["header"]["template"], "red")
             self.assertNotIn(self.conv, bot.busy)
             self.assertEqual(notify.load_state(self.conv)["bridge_running_until"], 0)
+
+    def test_bridge_reply_threaded_default_and_explicit_override(self):
+        bot = bridge.FeishuBridge(self.cfg)
+        success = {"ok": True, "message_id": "ack"}
+        with patch.object(client, "get_tenant_access_token", return_value="fake-token"), \
+             patch.object(client, "reply_app_message_threaded", return_value=success) as threaded, \
+             patch.object(client, "reply_app_message", return_value=success) as ordinary:
+            self.assertEqual(bot.reply("incoming", "Hello"), success)
+            threaded.assert_called_once_with("fake-token", "incoming", "Hello", "text", "feishu")
+            ordinary.assert_not_called()
+            self.assertEqual(bot.reply("incoming", "Hello", threaded=False), success)
+            ordinary.assert_called_once_with("fake-token", "incoming", "Hello", "text", "feishu")
+            self.cfg["feishu"]["delivery_mode"] = "stream"
+            bot.reply("incoming", "Hello")
+            self.assertEqual(ordinary.call_count, 2)
+            bot.reply("incoming", "Hello", threaded=True)
+            self.assertEqual(threaded.call_count, 2)
+
+    def test_bridge_topic_routing_ack_and_headless_result(self):
+        self.cfg["feishu"]["allowed_open_ids"] = ["ou_example"]
+        self.save_config()
+        # An unrecognized parent may be another user's topic message. Its root
+        # must take precedence over a different pinned Commander in the chat.
+        bridge.pin_target("example-chat", dict(self.target, conversation_id="wrong-conversation"))
+        bot = bridge.FeishuBridge(self.cfg)
+        with patch.object(client, "get_tenant_access_token", return_value="fake-token"), \
+             patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "root"}) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
+             patch.object(client, "reply_app_message_threaded", side_effect=[
+                 {"ok": True, "message_id": "ack"}, {"ok": True, "message_id": "result"}]) as threaded, \
+             patch.object(client, "reply_app_message", side_effect=[
+                 {"ok": True, "message_id": "card-only-ack"}, {"ok": True, "message_id": "card-only-result"}]) as ordinary, \
+             patch.object(bridge, "try_inject_live_terminal", return_value={"injected": False}), \
+             patch.object(bridge.subprocess, "run", return_value=SimpleNamespace(stdout="Done", stderr="", returncode=0)) as execute:
+            self.assertTrue(self.deliver_session()["ok"])
+            event = self.event("Continue")["event"]
+            event["message"].update(parent_id="other-user-message", root_id="root")
+            bot.handle_message(event["message"], event["sender"])
+            self.assertEqual(execute.call_args.args[0][2], self.conv)
+            send.assert_called_once()
+            update.assert_called_once()
+            self.assertEqual(update.call_args.args[1], "root")
+            ack, result = [call.args for call in threaded.call_args_list]
+            self.assertEqual(ack[1], "message-1")
+            self.assertIn("已转发", ack[2])
+            self.assertEqual(result[1], "root")
+            self.assertEqual(result[3], "interactive")
+            self.assertIn("Done", result[2]["elements"][0]["content"])
+            for msg in ("root", "ack", "result"):
+                self.assertEqual(client.lookup_message_route(msg), dict(self.target, chat_id="example-chat"))
+            self.assertEqual(len(client.get_session_thread("example-chat", self.conv)["history"]), 2)
+            ordinary.assert_not_called()
+            self.cfg["feishu"]["delivery_mode"] = "card_only"
+            self.save_config()
+            event["message"].update(message_id="message-2")
+            bot.handle_message(event["message"], event["sender"])
+            self.assertEqual(execute.call_count, 2)
+            self.assertEqual(update.call_count, 2)
+            # In card_only mode, neither ack nor result spawns a thread; both use ordinary reply_app_message.
+            self.assertEqual(threaded.call_count, 2)
+            self.assertEqual(ordinary.call_count, 2)
+            self.assertEqual(ordinary.call_args.args[1], "message-2")
+            self.assertEqual(client.lookup_message_route("card-only-result"), dict(self.target, chat_id="example-chat"))
+            send.assert_called_once()
 
     def test_missing_sdk_status_and_status_cli(self):
         with patch.dict(sys.modules, {"lark_oapi": None}), patch.object(sys, "stderr", io.StringIO()) as errors:

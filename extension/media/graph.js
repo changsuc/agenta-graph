@@ -29,6 +29,7 @@ const setNotifyFeishu = document.querySelector("#set-notify-feishu");
 const setNotifyFeishuHint = document.querySelector("#set-notify-feishu-hint");
 const feishuFields = document.querySelector("#feishu-config-fields");
 const feishuMode = document.querySelector("#set-feishu-mode");
+const feishuDeliveryMode = document.querySelector("#set-feishu-delivery-mode");
 const feishuDomain = document.querySelector("#set-feishu-domain");
 const feishuAppId = document.querySelector("#set-feishu-app-id");
 const feishuAppSecret = document.querySelector("#set-feishu-app-secret");
@@ -103,6 +104,7 @@ let notifySettings = {
   feishuEnabled: false,
   feishuConfigured: false,
   feishuMode: "app",
+  feishuDeliveryMode: "thread",
   feishuDomain: "feishu",
   feishuAutoStartBridge: true,
   feishuNotifyEvents: { question: true, error: true, turnDone: true, codexWorker: false },
@@ -1792,6 +1794,7 @@ function syncSettingsPanel() {
   if (!feishuDirty && !feishuSaving) {
     setNotifyFeishu.checked = Boolean(notifySettings.feishuEnabled);
     feishuMode.value = notifySettings.feishuMode ?? "app";
+    feishuDeliveryMode.value = notifySettings.feishuDeliveryMode ?? "thread";
     feishuDomain.value = notifySettings.feishuDomain ?? "feishu";
     feishuAppId.value = notifySettings.feishuAppId ?? "";
     feishuChatId.value = notifySettings.feishuDefaultChatId ?? "";
@@ -1938,6 +1941,7 @@ feishuSave.addEventListener("click", () => {
   };
   if (patch.feishuMode === "app") {
     Object.assign(patch, {
+      feishuDeliveryMode: feishuDeliveryMode.value,
       feishuDomain: feishuDomain.value,
       feishuAppId: feishuAppId.value,
       feishuDefaultChatId: feishuChatId.value,

@@ -19,6 +19,7 @@ CONFIG_PATH = Path.home() / ".gemini" / "config" / "notify.json"
 AGY_HOME = Path.home() / ".gemini" / "antigravity-cli"
 TOKEN_CACHE_PATH = AGY_HOME / "feishu_token.json"
 MESSAGE_MAP_PATH = AGY_HOME / "feishu_msg_map.json"
+SESSION_THREADS_PATH = AGY_HOME / "feishu_session_threads.json"
 LIVE_SESSIONS_PATH = AGY_HOME / "feishu_live_sessions.json"
 INBOX_DIR = AGY_HOME / "feishu_inbox"
 DOMAINS = {"feishu": "https://open.feishu.cn", "lark": "https://open.larksuite.com"}
@@ -30,6 +31,7 @@ DEFAULT_CONFIG = {
     "feishu": {
         "enabled": False,
         "mode": "app",
+        "delivery_mode": "thread",
         "domain": "feishu",
         "app_id": "",
         "app_secret": "",
@@ -101,7 +103,12 @@ def load_config() -> Dict[str, Any]:
         fs.update(webhook_url=env_hook, enabled=True)
     if "mode" not in raw_fs:
         fs["mode"] = "webhook" if fs.get("webhook_url") and not fs.get("app_id") else "app"
+    fs["delivery_mode"] = normalize_delivery_mode(fs.get("delivery_mode"))
     return cfg
+
+
+def normalize_delivery_mode(value):
+    return value if value in ("thread", "card_only", "stream") else "thread"
 
 
 def resolve_feishu_route(cfg, project_root, conversation_id, chat_id_override="") -> Optional[str]:
@@ -151,13 +158,17 @@ def api_base(domain: str) -> str:
 
 
 def _post_json(url, payload, token=""):
+    return _request_json("POST", url, payload, token)
+
+
+def _request_json(method, url, payload, token="", timeout=8):
     headers = {"Content-Type": "application/json; charset=utf-8"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                          headers=headers, method="POST")
+                          headers=headers, method=method)
     try:
-        with request.urlopen(req, timeout=8) as response:
+        with request.urlopen(req, timeout=timeout) as response:
             result = json.loads(response.read().decode("utf-8"))
     except error.HTTPError as exc:
         raise RuntimeError(f"Feishu HTTP error {exc.code}") from None
@@ -210,12 +221,25 @@ def build_card(title, subtitle, body, template="blue", footer="") -> Dict[str, A
     elements = [{"tag": "markdown", "content": (f"**{subtitle}**\n" if subtitle else "") + body}]
     if footer:
         elements.extend([{"tag": "hr"}, {"tag": "note", "elements": [{"tag": "plain_text", "content": footer}]}])
-    return {"header": {"title": {"tag": "plain_text", "content": title}, "template": template},
+    return {"config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": template},
             "elements": elements}
 
 
-def commander_footer(commander_id, conversation_id):
-    return f"💬 直接回复本条消息即可转发给该 Commander · {commander_id or conversation_id[:8]}"
+def build_session_anchor_card(title, subtitle, body, template="blue", history=None, footer="") -> Dict[str, Any]:
+    card = build_card(title, subtitle, body, template)
+    elements = card["elements"]
+    if history and len(history) >= 2:
+        elements.extend([{"tag": "hr"}, {"tag": "markdown", "content":
+                         "**最近动态**\n" + "\n".join(f"- {line}" for line in history[-5:])}])
+    if footer:
+        elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": footer}]})
+    return card
+
+
+def commander_footer(commander_id, conversation_id, threaded=False):
+    hint = "点开话题直接回复，或引用卡片即可转发给该 Commander" if threaded else "直接回复本条消息即可转发给该 Commander"
+    return f"💬 {hint} · {commander_id or conversation_id[:8]}"
 
 
 def _message_result(response):
@@ -246,14 +270,33 @@ def send_app_card(token, chat_id, card, domain="feishu") -> Dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def reply_app_message(token, message_id, text_or_card, msg_type="text", domain="feishu") -> Dict[str, Any]:
+def update_app_card(token, message_id, card, domain="feishu") -> Dict[str, Any]:
     try:
-        content = {"text": text_or_card} if msg_type == "text" else text_or_card
-        url = f"{api_base(domain)}/open-apis/im/v1/messages/{parse.quote(message_id, safe='')}/reply"
-        return _message_result(_post_json(url, {"msg_type": msg_type,
-                                                "content": json.dumps(content, ensure_ascii=False)}, token))
+        url = f"{api_base(domain)}/open-apis/im/v1/messages/{parse.quote(message_id, safe='')}"
+        response = _request_json("PATCH", url, {"content": json.dumps(card, ensure_ascii=False)}, token)
+        _check_response(response)
+        return {"ok": True, "message_id": message_id}
     except (RuntimeError, ValueError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def reply_app_message(token, message_id, content, msg_type="text", domain="feishu", reply_in_thread=False) -> Dict[str, Any]:
+    try:
+        content = {"text": content} if msg_type == "text" else content
+        url = f"{api_base(domain)}/open-apis/im/v1/messages/{parse.quote(message_id, safe='')}/reply"
+        payload = {"msg_type": msg_type, "content": json.dumps(content, ensure_ascii=False)}
+        if reply_in_thread:
+            payload["reply_in_thread"] = True
+        return _message_result(_post_json(url, payload, token))
+    except (RuntimeError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def reply_app_message_threaded(token, message_id, content, msg_type="text", domain="feishu") -> Dict[str, Any]:
+    result = reply_app_message(token, message_id, content, msg_type, domain, reply_in_thread=True)
+    if not result.get("ok"):
+        result = reply_app_message(token, message_id, content, msg_type, domain, reply_in_thread=False)
+    return result
 
 
 def send_webhook_card(webhook_url, secret, title, subtitle, body, template="blue") -> Dict[str, Any]:
@@ -284,6 +327,90 @@ def record_message_route(message_id, info) -> None:
 def lookup_message_route(message_id) -> Dict[str, Any]:
     info = read_json(MESSAGE_MAP_PATH).get(message_id)
     return info if isinstance(info, dict) else {}
+
+
+def get_session_thread(chat_id, conversation_id) -> Dict[str, Any]:
+    info = read_json(SESSION_THREADS_PATH).get(f"{chat_id}::{conversation_id}")
+    return info if isinstance(info, dict) else {}
+
+
+def _save_session_thread(chat_id, conversation_id, info):
+    """Store a session while the caller holds the session-thread store lock."""
+    key = f"{chat_id}::{conversation_id}"
+    sessions = read_json(SESSION_THREADS_PATH)
+    sessions.pop(key, None)
+    sessions[key] = info
+    atomic_write_json(SESSION_THREADS_PATH, dict(list(sessions.items())[-200:]))
+
+
+def save_session_thread(chat_id, conversation_id, info) -> None:
+    with json_lock(SESSION_THREADS_PATH):
+        _save_session_thread(chat_id, conversation_id, info)
+
+
+def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, commander_id, commander_title,
+                         title, subtitle, body, template, event_type, footer, reply_to_message_id="", force_feishu=False):
+    fs = cfg.get("feishu") or {}
+    mode = normalize_delivery_mode(fs.get("delivery_mode"))
+    domain = fs.get("domain", "feishu")
+    route = {"conversation_id": conversation_id, "project_root": str(project_root),
+             "commander_id": commander_id, "commander_title": commander_title, "chat_id": chat_id}
+    card = build_card(title, subtitle, body, template, footer)
+    if mode == "stream":
+        result = reply_app_message(token, reply_to_message_id, card, "interactive", domain) if reply_to_message_id else {}
+        if not result.get("ok"):
+            result = send_app_card(token, chat_id, card, domain)
+        if result.get("ok"):
+            record_message_route(result["message_id"], route)
+            return {**result, "root_message_id": result["message_id"]}
+        return result
+
+    # Serialize the entire anchor read/PATCH/create/write operation across hook
+    # processes and bridge threads so simultaneous events cannot create two roots
+    # or overwrite each other's history.
+    with json_lock(SESSION_THREADS_PATH):
+        session = get_session_thread(chat_id, conversation_id)
+        root_id = session.get("root_message_id", "")
+        history = session.get("history", [])
+        if not isinstance(history, list):
+            history = []
+        preview = " ".join(body.split())
+        if len(preview) > 80:
+            preview = preview[:79].rstrip() + "…"
+        label = {"question": "❓ 提问", "error": "❌ 异常", "turn_done": "✅ 完成",
+                 "codex_worker": "🔧 Codex"}.get(event_type, event_type)
+        history = [*history, f"{time.strftime('%H:%M')} {label} · {preview}"][-5:]
+        anchor = build_session_anchor_card(title, subtitle, body, template, history, footer)
+        updated = bool(root_id and update_app_card(token, root_id, anchor, domain).get("ok"))
+        if not updated:
+            result = send_app_card(token, chat_id, anchor, domain)
+            if not result.get("ok"):
+                return result
+            root_id = result["message_id"]
+        _save_session_thread(chat_id, conversation_id, {"root_message_id": root_id, "history": history})
+        record_message_route(root_id, route)
+
+    urgent = event_type in ("question", "error") or force_feishu
+    if updated and mode == "thread" and urgent:
+        # Always post threaded updates under the session's root anchor so a
+        # top-level quote-reply cannot spawn an orphan second thread.
+        result = reply_app_message_threaded(token, root_id, card, "interactive", domain)
+        if not result.get("ok") and reply_to_message_id and reply_to_message_id != root_id:
+            result = reply_app_message(token, reply_to_message_id, card, "interactive", domain)
+        if not result.get("ok"):
+            return result
+        record_message_route(result["message_id"], route)
+        return {**result, "root_message_id": root_id}
+    if updated and mode == "card_only" and force_feishu:
+        target_id = reply_to_message_id or root_id
+        result = reply_app_message(token, target_id, card, "interactive", domain)
+        if not result.get("ok") and reply_to_message_id and reply_to_message_id != root_id:
+            result = reply_app_message(token, root_id, card, "interactive", domain)
+        if not result.get("ok"):
+            return result
+        record_message_route(result["message_id"], route)
+        return {**result, "root_message_id": root_id}
+    return {"ok": True, "message_id": root_id, "root_message_id": root_id}
 
 
 def record_live_session(conversation_id, agy_pid, ancestor_pids, project_root) -> None:

@@ -26,6 +26,8 @@ export interface FeishuNotifyEvents {
   codexWorker: boolean;
 }
 
+export type FeishuDeliveryMode = "thread" | "card_only" | "stream";
+
 export interface CommanderFeishuState {
   scopeKey: string;
   ownBinding?: FeishuBinding;
@@ -42,6 +44,7 @@ export interface NotifySettingsView {
   feishuEnabled: boolean;
   feishuConfigured: boolean;
   feishuMode: "app" | "webhook";
+  feishuDeliveryMode: FeishuDeliveryMode;
   feishuDomain: "feishu" | "lark";
   feishuAppId: string;
   feishuHasAppSecret: boolean;
@@ -60,6 +63,7 @@ export interface NotifyConfigPatch {
   macosEnabled?: boolean;
   feishuEnabled?: boolean;
   feishuMode?: "app" | "webhook";
+  feishuDeliveryMode?: FeishuDeliveryMode;
   feishuDomain?: "feishu" | "lark";
   feishuAppId?: string;
   feishuAppSecret?: string;
@@ -94,6 +98,7 @@ const defaults = {
   feishu: {
     enabled: false,
     mode: "app",
+    delivery_mode: "thread",
     domain: "feishu",
     app_id: "",
     app_secret: "",
@@ -156,6 +161,10 @@ function feishuMode(feishu: Record<string, unknown>): "app" | "webhook" {
   return trimmedString(feishu.webhook_url) && !trimmedString(feishu.app_id) ? "webhook" : "app";
 }
 
+function normalizeFeishuDeliveryMode(value: unknown): FeishuDeliveryMode {
+  return value === "card_only" || value === "stream" ? value : "thread";
+}
+
 function bindingView(value: unknown): FeishuBinding {
   const binding = objectRecord(value);
   return {
@@ -185,6 +194,7 @@ export function notifySettingsView(config: NotifyConfig): NotifySettingsView {
     feishuEnabled: booleanOr(feishu.enabled, defaults.feishu.enabled),
     feishuConfigured: mode === "app" ? Boolean(appId && hasAppSecret && defaultChatId) : webhookConfigured,
     feishuMode: mode,
+    feishuDeliveryMode: normalizeFeishuDeliveryMode(feishu.delivery_mode),
     feishuDomain: feishu.domain === "lark" ? "lark" : "feishu",
     feishuAppId: appId,
     feishuHasAppSecret: hasAppSecret,
@@ -276,9 +286,11 @@ export function updateNotifyConfig(patch: NotifyConfigPatch, file = defaultNotif
     }
     if (!Object.keys(patch).some(key => key.startsWith("feishu"))) return;
     const current = objectRecord(next.feishu);
-    const feishu = { ...defaults.feishu, ...current, mode: feishuMode(current) } as Record<string, unknown>;
+    const feishu = { ...defaults.feishu, ...current, mode: feishuMode(current),
+      delivery_mode: normalizeFeishuDeliveryMode(current.delivery_mode) } as Record<string, unknown>;
     if (typeof patch.feishuEnabled === "boolean") feishu.enabled = patch.feishuEnabled;
     if (patch.feishuMode === "app" || patch.feishuMode === "webhook") feishu.mode = patch.feishuMode;
+    if (patch.feishuDeliveryMode !== undefined) feishu.delivery_mode = normalizeFeishuDeliveryMode(patch.feishuDeliveryMode);
     if (patch.feishuDomain === "feishu" || patch.feishuDomain === "lark") feishu.domain = patch.feishuDomain;
     if (typeof patch.feishuAppId === "string") feishu.app_id = patch.feishuAppId.trim();
     if (typeof patch.feishuDefaultChatId === "string") feishu.default_chat_id = patch.feishuDefaultChatId.trim();
@@ -319,7 +331,8 @@ export function updateFeishuBinding(scopeKey: string, patch: Partial<FeishuBindi
         label: typeof patch.label === "string" ? patch.label.trim() : binding.label,
       };
     }
-    next.feishu = { ...defaults.feishu, ...current, mode: feishuMode(current), bindings };
+    next.feishu = { ...defaults.feishu, ...current, mode: feishuMode(current),
+      delivery_mode: normalizeFeishuDeliveryMode(current.delivery_mode), bindings };
   });
 }
 

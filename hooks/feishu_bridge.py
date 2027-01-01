@@ -260,10 +260,13 @@ class FeishuBridge:
             return
         threading.Thread(target=self.handle_message, args=(message, sender), daemon=True).start()
 
-    def reply(self, message_id, content, msg_type="text"):
+    def reply(self, message_id, content, msg_type="text", threaded=None):
         try:
             token = feishu.get_tenant_access_token(self.fs.get("app_id"), self.fs.get("app_secret"), self.domain)
-            result = feishu.reply_app_message(token, message_id, content, msg_type, self.domain)
+            if threaded is None:
+                threaded = feishu.normalize_delivery_mode(self.fs.get("delivery_mode")) == "thread"
+            send = feishu.reply_app_message_threaded if threaded else feishu.reply_app_message
+            result = send(token, message_id, content, msg_type, self.domain)
         except (OSError, RuntimeError, ValueError, KeyError) as exc:
             result = {"ok": False, "error": str(exc)}
         if not result.get("ok"):
@@ -283,62 +286,68 @@ class FeishuBridge:
             if not cfg.get("enabled", True) or not cfg["feishu"].get("enabled") or cfg["feishu"].get("mode") != "app":
                 return
             allowed = cfg["feishu"].get("allowed_open_ids") or []
+            threaded = feishu.normalize_delivery_mode(cfg["feishu"].get("delivery_mode")) == "thread"
             command, _, argument = text.partition(" ")
             command = command.lower()
             if command == "/whoami":
-                self.reply(message_id, f"你的 open_id：{open_id}\n当前 chat_id：{chat_id}")
+                self.reply(message_id, f"你的 open_id：{open_id}\n当前 chat_id：{chat_id}", threaded=threaded)
             elif command == "/help":
-                self.reply(message_id, HELP_TEXT)
+                self.reply(message_id, HELP_TEXT, threaded=threaded)
             elif not allowed:
                 self.reply(
                     message_id,
                     f"为保证本地会话安全，请先将你的 open_id（{open_id}）加入插件设置中的 Allowed Open IDs 白名单后再发送指令。",
+                    threaded=threaded,
                 )
             elif open_id not in allowed:
                 if field(message, "chat_type", "") == "p2p":
                     self.reply(
                         message_id,
                         f"⚠️ 你的 open_id（{open_id}）不在允许回复的白名单中。\n请确认白名单里填的是 ou_...（个人 open_id），而不是 oc_...（会话 chat_id）。",
+                        threaded=threaded,
                     )
                 return
             elif command in ("/status", "/list"):
                 targets = active_commanders(cfg)
                 lines = [f"{t['commander_id']} · {t['commander_title']} · {Path(t['project_root']).name} · "
                          f"{t['conversation_id'][:8]}" for t in targets]
-                self.reply(message_id, "\n".join(lines) if lines else "没有找到活跃的 Commander。")
+                self.reply(message_id, "\n".join(lines) if lines else "没有找到活跃的 Commander。", threaded=threaded)
             elif command == "/use":
-                self.use_target(cfg, message_id, chat_id, argument.strip())
+                self.use_target(cfg, message_id, chat_id, argument.strip(), threaded=threaded)
             else:
                 target = resolve_target(cfg, chat_id, field(message, "parent_id"), field(message, "root_id"))
                 if not target:
-                    self.reply(message_id, "请直接回复某个 Commander 卡片，或使用 /list 后运行 /use <id> 选择目标。")
+                    self.reply(message_id, "请直接回复某个 Commander 卡片，或使用 /list 后运行 /use <id> 选择目标。", threaded=threaded)
                 else:
                     self.resume(message_id, chat_id, target, text, cfg)
             self.write_status(handled=True)
         except Exception as exc:
             self.write_status(last_error=f"Message handling failed: {exc}")
 
-    def use_target(self, cfg, message_id, chat_id, argument):
+    def use_target(self, cfg, message_id, chat_id, argument, threaded=None):
         targets = active_commanders(cfg)
         exact = [t for t in targets if argument in (t["commander_id"], t["conversation_id"])]
         matches = exact or [t for t in targets if argument and
                             (t["commander_id"].startswith(argument) or t["conversation_id"].startswith(argument))]
         if len(matches) != 1:
-            self.reply(message_id, "目标不唯一或不存在。请使用 /list 查看 Commander，并指定唯一的会话 ID 前缀。")
+            self.reply(message_id, "目标不唯一或不存在。请使用 /list 查看 Commander，并指定唯一的会话 ID 前缀。", threaded=threaded)
             return
         target = matches[0]
         pin_target(chat_id, target)
         self.reply(message_id, f"已选择 {target['commander_id']} · {target['commander_title']} · "
-                   f"{Path(target['project_root']).name}")
+                   f"{Path(target['project_root']).name}", threaded=threaded)
 
     def resume(self, message_id, chat_id, target, text, cfg):
         conversation_id = target["conversation_id"]
+        fs = cfg["feishu"]
+        delivery_mode = feishu.normalize_delivery_mode(fs.get("delivery_mode"))
+        threaded = delivery_mode == "thread"
         with self.busy_lock:
             busy = conversation_id in self.busy
             if not busy:
                 self.busy.add(conversation_id)
         if busy:
-            self.reply(message_id, "⏳ 该 Commander 正在处理上一条消息，请稍后再试")
+            self.reply(message_id, "⏳ 该 Commander 正在处理上一条消息，请稍后再试", threaded=threaded)
             return
         try:
             project = target["project_root"]
@@ -349,7 +358,8 @@ class FeishuBridge:
                                      bridge_running_until=0)
             inject = try_inject_live_terminal(conversation_id, text)
             if inject["injected"]:
-                ack = self.reply(message_id, f"⚡ 已实时输入本机 VS Code 终端（{inject['terminal_name'] or 'agy'}），执行中，完成后自动回传结果…")
+                ack = self.reply(message_id, f"⚡ 已实时输入本机 VS Code 终端（{inject['terminal_name'] or 'agy'}），执行中，完成后自动回传结果…",
+                                 threaded=threaded)
                 if ack.get("ok"):
                     feishu.record_message_route(ack["message_id"], route)
                 return
@@ -359,7 +369,7 @@ class FeishuBridge:
                 if cur_state.get("feishu_reply_message_id") == message_id:
                     cur_state.update(feishu_force_reply_once=False, feishu_reply_message_id="", feishu_reply_chat_id="")
                     feishu.atomic_write_json(state_path, cur_state)
-            ack = self.reply(message_id, f"⏳ 已转发给 {Path(project).name} · {title}，处理中...")
+            ack = self.reply(message_id, f"⏳ 已转发给 {Path(project).name} · {title}，处理中...", threaded=threaded)
             if ack.get("ok"):
                 feishu.record_message_route(ack["message_id"], route)
             try:
@@ -384,14 +394,28 @@ class FeishuBridge:
                 response, failed = f"无法运行 agy：{exc}", True
             finally:
                 notify_user.update_state(conversation_id, bridge_reply_at=time.time(), bridge_running_until=0)
-            template = "red" if failed else "orange" if response.rstrip().endswith(("?", "？")) else "blue"
-            footer = feishu.commander_footer(target.get("commander_id"), conversation_id)
+            event_type = "error" if failed else "question" if response.rstrip().endswith(("?", "？")) else "turn_done"
+            template = notify_user.EVENT_TEMPLATES[event_type]
+            footer = feishu.commander_footer(target.get("commander_id"), conversation_id, threaded=delivery_mode != "stream")
             if inject.get("live_elsewhere"):
                 footer += f"\n⚠️ 检测到该会话在其他终端打开，回电脑后请重新 agy -r {conversation_id[:8]} 同步"
-            card = feishu.build_card(f"Agy · {title}", Path(project).name, response, template, footer)
-            reply = self.reply(message_id, card, "interactive")
-            if reply.get("ok"):
-                feishu.record_message_route(reply["message_id"], route)
+            card_title, subtitle = f"Agy · {title}", Path(project).name
+            if delivery_mode == "stream":
+                card = feishu.build_card(card_title, subtitle, response, template, footer)
+                reply = self.reply(message_id, card, "interactive", threaded=False)
+                if reply.get("ok"):
+                    feishu.record_message_route(reply["message_id"], route)
+            else:
+                try:
+                    token = feishu.get_tenant_access_token(fs.get("app_id"), fs.get("app_secret"), self.domain)
+                    reply = feishu.deliver_session_card(
+                        cfg, token, chat_id, conversation_id, project, target.get("commander_id", ""),
+                        target.get("commander_title", ""), card_title, subtitle, response, template,
+                        event_type, footer, reply_to_message_id=message_id, force_feishu=True)
+                except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                    reply = {"ok": False, "error": str(exc)}
+                if not reply.get("ok"):
+                    self.write_status(last_error=str(reply.get("error") or "Feishu session delivery failed"))
         finally:
             with self.busy_lock:
                 self.busy.discard(conversation_id)

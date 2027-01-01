@@ -104,6 +104,11 @@
           <option value="app">App Long-Connection</option><option value="webhook">Webhook</option>
         </select></label>
         <div id="feishu-app-fields" class="feishu-fields">
+          <label class="feishu-field"><span>消息收纳模式</span><select id="set-feishu-delivery-mode">
+            <option value="thread">话题 + 卡片折叠（推荐）</option>
+            <option value="card_only">仅原地更新单卡</option>
+            <option value="stream">传统逐条发送</option>
+          </select></label>
           <label class="feishu-field"><span>Domain</span><select id="set-feishu-domain">
             <option value="feishu">Feishu</option><option value="lark">Lark</option>
           </select></label>

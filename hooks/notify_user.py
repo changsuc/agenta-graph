@@ -186,12 +186,19 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
     if not target and not reply_to_message_id:
         return {"ok": False, "error": "No Feishu target configured"}
     commander = feishu.resolve_commander_info(project, conversation_id)
-    footer = feishu.commander_footer(commander.get("id"), conversation_id) if conversation_id else ""
-    card = feishu.build_card(title, subtitle, body, template, footer)
+    delivery_mode = feishu.normalize_delivery_mode(fs.get("delivery_mode"))
+    footer = feishu.commander_footer(commander.get("id"), conversation_id,
+                                     threaded=delivery_mode != "stream" and event_type != "test") if conversation_id else ""
     try:
         domain = fs.get("domain", "feishu")
         token = feishu.get_tenant_access_token(fs.get("app_id"), fs.get("app_secret"), domain)
-        result = feishu.reply_app_message(token, reply_to_message_id, card, "interactive", domain) if reply_to_message_id else {}
+        if conversation_id and event_type != "test":
+            return feishu.deliver_session_card(cfg, token, target, conversation_id, project,
+                                               commander.get("id", ""), commander.get("title", ""),
+                                               title, subtitle, body, template, event_type, footer,
+                                               reply_to_message_id, force_feishu)
+        card = feishu.build_card(title, subtitle, body, template, footer)
+        result = feishu.reply_app_message(token, reply_to_message_id, card, "interactive", domain) if reply_to_message_id and event_type != "test" else {}
         if not result.get("ok"):
             result = feishu.send_app_card(token, target, card, domain)
         if result.get("ok") and conversation_id:
