@@ -420,10 +420,26 @@ class FeishuBridge:
                 footer += f"\n⚠️ 检测到该会话在其他终端打开，回电脑后请重新 agy -r {conversation_id[:8]} 同步"
             card_title, subtitle = f"Agy · {title}", Path(project).name
             if delivery_mode == "stream":
-                card = feishu.build_card(card_title, subtitle, response, template, footer)
-                reply = self.reply(message_id, card, "interactive", threaded=False)
-                if reply.get("ok"):
+                chunk_limit = feishu._positive_int(fs.get("max_body_chars"), feishu.DEFAULT_MAX_BODY_CHARS, 400, 8000)
+                chunks = feishu.split_body_chunks(response, chunk_limit, feishu.MAX_CARD_BODY_BYTES)
+                target_id = message_id
+                token = None
+                for idx, chunk in enumerate(chunks, 1):
+                    card = feishu._chunk_card(card_title, subtitle, chunk, idx, len(chunks), template, footer)
+                    reply = self.reply(target_id, card, "interactive", threaded=False) if target_id else {}
+                    if not reply.get("ok"):
+                        try:
+                            if token is None:
+                                token = feishu.get_tenant_access_token(fs.get("app_id"), fs.get("app_secret"), self.domain)
+                            reply = feishu.send_app_card(token, chat_id, card, self.domain)
+                        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                            reply = {"ok": False, "error": str(exc)}
+                        if not reply.get("ok"):
+                            self.write_status(last_error=str(reply.get("error") or "Feishu stream delivery failed"))
+                            break
                     feishu.record_message_route(reply["message_id"], route)
+                    if idx == 1:
+                        target_id = reply["message_id"]
             else:
                 try:
                     token = feishu.get_tenant_access_token(fs.get("app_id"), fs.get("app_secret"), self.domain)

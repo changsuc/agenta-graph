@@ -12,12 +12,14 @@ Manual test:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -77,7 +79,7 @@ def extract_last_assistant_text(transcript_path: str) -> str:
         with open(transcript_path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - 32768))
+            f.seek(max(0, size - 262144))
             tail = f.read().decode("utf-8", errors="replace").splitlines()
     except Exception:
         return ""
@@ -173,8 +175,6 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
         return {"ok": False, "error": "Feishu route is muted"}
     template = EVENT_TEMPLATES[event_type]
     body = body.strip()
-    if len(body) > 800:
-        body = body[:799].rstrip() + "…"
     mode = fs.get("mode")
     if mode is None:
         mode = "webhook" if fs.get("webhook_url") and not fs.get("app_id") else "app"
@@ -197,7 +197,9 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
                                                commander.get("id", ""), commander.get("title", ""),
                                                title, subtitle, body, template, event_type, footer,
                                                reply_to_message_id, force_feishu)
-        card = feishu.build_card(title, subtitle, body, template, footer)
+        safe_body, _ = feishu.make_anchor_summary(body, feishu.DEFAULT_MAX_BODY_CHARS,
+                                                  feishu.MAX_CARD_BODY_BYTES, has_thread_detail=False)
+        card = feishu.build_card(title, subtitle, safe_body, template, footer)
         result = feishu.reply_app_message(token, reply_to_message_id, card, "interactive", domain) if reply_to_message_id and event_type != "test" else {}
         if not result.get("ok"):
             result = feishu.send_app_card(token, target, card, domain)
@@ -232,8 +234,24 @@ def deliver_now(title, subtitle, body, event_type="turn_done", project="", conve
 def spawn_delivery(title, subtitle, body, event_type="turn_done", project="", conversation_id="",
                    skip_feishu=False, chat_id="", reply_to_message_id="", force_feishu=False):
     cmd = [sys.executable, str(Path(__file__).resolve()), "--deliver", "--title=" + title,
-           "--subtitle=" + subtitle, "--body=" + body, "--event-type", event_type,
+           "--subtitle=" + subtitle, "--event-type", event_type,
            "--project", project, "--conversation-id", conversation_id]
+    body_file = None
+    if len(body) > 1000:
+        STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        STATE_DIR.chmod(0o700)
+        fd, name = tempfile.mkstemp(prefix=".deliver_body_", suffix=".txt", dir=STATE_DIR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(body)
+        except Exception:
+            if os.path.exists(name):
+                os.unlink(name)
+            raise
+        body_file = name
+        cmd.extend(["--body-file", body_file])
+    else:
+        cmd.append("--body=" + body)
     if skip_feishu:
         cmd.append("--skip-feishu")
     if chat_id:
@@ -242,8 +260,13 @@ def spawn_delivery(title, subtitle, body, event_type="turn_done", project="", co
         cmd.extend(["--reply-to-message-id", reply_to_message_id])
     if force_feishu:
         cmd.append("--force-feishu")
-    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        if body_file and os.path.exists(body_file):
+            os.unlink(body_file)
+        raise
 
 
 def question_body(args):
@@ -309,47 +332,69 @@ def handle_hook() -> None:
         reason = str(payload.get("terminationReason") or "")
         fully_idle = bool(payload.get("fullyIdle", True))
         now = time.time()
-        force_reply = False
-        reply_options = {}
-        if fully_idle:
-            path = state_file(state_id)
-            with feishu.json_lock(path):
-                st = feishu.read_json(path)
-                changes = {"started_at": 0}
-                if not bridge_exec:
-                    has_force = bool(st.get("feishu_force_reply_once")) and (now - float(st.get("feishu_force_reply_at") or 0) < 1800)
-                    if has_force:
-                        changes.update(feishu_force_reply_once=False, feishu_reply_message_id="", feishu_reply_chat_id="")
-                        if reason != "USER_CANCELED":
-                            force_reply = True
-                            reply_options = {"chat_id": str(st.get("feishu_reply_chat_id") or ""),
-                                             "reply_to_message_id": str(st.get("feishu_reply_message_id") or ""),
-                                             "force_feishu": True}
-                feishu.atomic_write_json(path, {**st, **changes})
-        else:
-            st = load_state(state_id)
-        started_at = float(st.get("started_at") or 0)
-        elapsed = now - started_at if started_at > 0 else 0.0
-        notified_ask_at = float(st.get("notified_ask_at") or 0)
-        if cfg.get("enabled", True) and fully_idle and reason != "USER_CANCELED":
+        enabled = bool(cfg.get("enabled", True)) and reason != "USER_CANCELED"
+        err_text = str(payload.get("error") or "执行发生错误，请检查终端。") if reason == "ERROR" else ""
+        reply = "" if (not enabled or reason == "ERROR") else extract_last_assistant_text(str(payload.get("transcriptPath") or ""))
+        sig = (hashlib.sha256(f"ERROR\0{err_text}".encode("utf-8")).hexdigest()[:16] if reason == "ERROR"
+               else hashlib.sha256(f"REPLY\0{reply}".encode("utf-8")).hexdigest()[:16] if reply else "")
+        has_q = (bool(cfg.get("notify_on_question", True)) and looks_like_question(reply)) if (enabled and reason != "ERROR") else False
+        min_turn = float(cfg.get("min_turn_seconds", 20))
+        delivery = None
+
+        # Stop fires when the agent hands control back to the user, even while
+        # background watchers (e.g. watch_job.py) keep fullyIdle=False. Perform
+        # state consumption and duplicate checks atomically under json_lock.
+        path = state_file(state_id)
+        with feishu.json_lock(path):
+            st = feishu.read_json(path)
+            changes = {"started_at": 0}
+            force_reply = False
+            reply_options = {}
+            if not bridge_exec:
+                has_force = bool(st.get("feishu_force_reply_once")) and (now - float(st.get("feishu_force_reply_at") or 0) < 1800)
+                if has_force:
+                    changes.update(feishu_force_reply_once=False, feishu_reply_message_id="", feishu_reply_chat_id="")
+                    if reason != "USER_CANCELED":
+                        force_reply = True
+                        reply_options = {"chat_id": str(st.get("feishu_reply_chat_id") or ""),
+                                         "reply_to_message_id": str(st.get("feishu_reply_message_id") or ""),
+                                         "force_feishu": True}
+            started_at = float(st.get("started_at") or 0)
+            elapsed = now - started_at if started_at > 0 else 0.0
+            notified_ask_at = float(st.get("notified_ask_at") or 0)
+            if enabled:
+                skip_feishu = not force_reply and bridge_handled_turn(st, now)
+                bg_note = "" if fully_idle else "后台任务运行中"
+                duplicate = not force_reply and bool(sig) and started_at == 0 and st.get("last_stop_sig") == sig
+                if reason == "ERROR":
+                    if not duplicate:
+                        changes.update(last_stop_sig=sig, last_stop_at=now)
+                        delivery = ("error", " · ".join(filter(None, ("ERROR", bg_note))), err_text, skip_feishu, reply_options)
+                else:
+                    ask_suppressed = has_q and now - notified_ask_at <= 10
+                    if ask_suppressed and sig:
+                        changes.update(last_stop_sig=sig, last_stop_at=now)
+                    should_send = not duplicate and (
+                        force_reply or (has_q and not ask_suppressed) or (not has_q and elapsed >= min_turn)
+                    )
+                    if should_send:
+                        if sig:
+                            changes.update(last_stop_sig=sig, last_stop_at=now)
+                        duration = f"耗时 {int(elapsed)}s" if elapsed >= 1 else ""
+                        subtitle = (" · ".join(filter(None, ("等待你确认", bg_note))) if has_q
+                                    else " · ".join(filter(None, ("本轮完成", duration, bg_note))))
+                        delivery = ("question" if has_q else "turn_done", subtitle,
+                                    reply or "当前回合已完成，等待你的下一步指令。", skip_feishu, reply_options)
+            feishu.atomic_write_json(path, {**st, **changes})
+
+        if delivery is not None:
+            event_type, subtitle, body_text, skip_feishu, reply_options = delivery
             project = project_root(payload)
             label = commander_label(project, conversation_id)
-            skip_feishu = not force_reply and bridge_handled_turn(st, now)
-            if reason == "ERROR":
-                spawn_delivery(f"Agy 异常中断 · {label}", "ERROR",
-                               str(payload.get("error") or "执行发生错误，请检查终端。"),
-                               "error", project, conversation_id, skip_feishu, **reply_options)
-            else:
-                reply = extract_last_assistant_text(str(payload.get("transcriptPath") or ""))
-                has_q = bool(cfg.get("notify_on_question", True)) and looks_like_question(reply)
-                # Avoid a duplicate question immediately after ask_question,
-                # while still reporting a completed turn if the reply is final.
-                if force_reply or (has_q and now - notified_ask_at > 10) or (not has_q and elapsed >= float(cfg.get("min_turn_seconds", 20))):
-                    duration = f"耗时 {int(elapsed)}s" if elapsed >= 1 else ""
-                    subtitle = "等待你确认" if has_q else " · ".join(filter(None, ("本轮完成", duration)))
-                    title = f"Agy 等待回复 · {label}" if has_q else f"Agy 已完成 · {label}"
-                    spawn_delivery(title, subtitle, reply or "当前回合已完成，等待你的下一步指令。",
-                                   "question" if has_q else "turn_done", project, conversation_id, skip_feishu, **reply_options)
+            title = (f"Agy 异常中断 · {label}" if event_type == "error"
+                     else f"Agy 等待回复 · {label}" if event_type == "question"
+                     else f"Agy 已完成 · {label}")
+            spawn_delivery(title, subtitle, body_text, event_type, project, conversation_id, skip_feishu, **reply_options)
     print("{}")
 
 
@@ -364,6 +409,7 @@ def main() -> int:
     parser.add_argument("--title", default="")
     parser.add_argument("--subtitle", default="")
     parser.add_argument("--body", default="")
+    parser.add_argument("--body-file", default="")
     parser.add_argument("--event-type", choices=EVENT_TEMPLATES, default="turn_done")
     parser.add_argument("--project", default="")
     parser.add_argument("--conversation-id", default="")
@@ -381,7 +427,21 @@ def main() -> int:
         print("OK: test notification sent.")
         return 0
     if args.deliver:
-        deliver_now(args.title, args.subtitle, args.body, args.event_type, args.project,
+        body = args.body
+        if args.body_file:
+            body_path = Path(args.body_file)
+            try:
+                body = body_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                body = args.body
+            finally:
+                try:
+                    if (not body_path.is_symlink() and body_path.name.startswith(".deliver_body_")
+                            and body_path.parent.resolve() == STATE_DIR.resolve()):
+                        os.unlink(body_path)
+                except OSError:
+                    pass
+        deliver_now(args.title, args.subtitle, body, args.event_type, args.project,
                     args.conversation_id, args.chat_id, args.skip_feishu, args.reply_to_message_id, args.force_feishu)
     else:
         handle_hook()

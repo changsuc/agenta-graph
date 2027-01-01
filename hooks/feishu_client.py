@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,14 @@ SESSION_THREADS_PATH = AGY_HOME / "feishu_session_threads.json"
 LIVE_SESSIONS_PATH = AGY_HOME / "feishu_live_sessions.json"
 INBOX_DIR = AGY_HOME / "feishu_inbox"
 DOMAINS = {"feishu": "https://open.feishu.cn", "lark": "https://open.larksuite.com"}
+DEFAULT_ANCHOR_SUMMARY_CHARS = 500
+DEFAULT_MAX_BODY_CHARS = 4000
+MAX_ANCHOR_SUMMARY_BYTES = 3000
+MAX_CARD_BODY_BYTES = 20000
+MAX_BODY_CHUNKS = 6
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$")
+_OPEN_FENCE_RE = re.compile(r"^\s{0,3}(`{3,})([^`]*)$")
+_CLOSE_FENCE_RE = re.compile(r"^\s{0,3}(`{3,})\s*$")
 DEFAULT_CONFIG = {
     "enabled": True,
     "min_turn_seconds": 20,
@@ -217,6 +226,135 @@ def get_tenant_access_token(app_id, app_secret, domain="feishu") -> str:
         return token
 
 
+def _positive_int(value, default, minimum, maximum):
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _update_fence(line: str, fence_len: int, lang: str):
+    if fence_len:
+        close = _CLOSE_FENCE_RE.match(line)
+        if close and len(close.group(1)) >= fence_len:
+            return 0, "", True
+        return fence_len, lang, False
+    opened = _OPEN_FENCE_RE.match(line)
+    if opened:
+        info = opened.group(2).strip().split(maxsplit=1)
+        return len(opened.group(1)), (info[0] if info else ""), True
+    return 0, "", False
+
+
+def format_feishu_markdown(text: str) -> str:
+    """Convert ATX headings outside code fences to bold lines for Feishu Card v1."""
+    if not text:
+        return ""
+    out = []
+    fence_len, lang = 0, ""
+    for line in str(text).replace("\r\n", "\n").splitlines():
+        fence_len, lang, toggled = _update_fence(line, fence_len, lang)
+        if toggled or fence_len:
+            out.append(line)
+            continue
+        match = _HEADING_RE.match(line)
+        if match:
+            heading = match.group(1).strip()
+            if heading and not (heading.startswith("**") and heading.endswith("**")):
+                heading = f"**{heading}**"
+            out.append(heading)
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _trim_utf8(text: str, max_chars: int, max_bytes: int) -> str:
+    clipped = text[:max_chars]
+    if len(clipped.encode("utf-8")) <= max_bytes:
+        return clipped
+    lo, hi = 0, len(clipped)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(clipped[:mid].encode("utf-8")) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return clipped[:lo]
+
+
+def _fence_state(text: str):
+    fence_len, lang = 0, ""
+    for line in text.splitlines():
+        fence_len, lang, _ = _update_fence(line, fence_len, lang)
+    return fence_len, lang
+
+
+def _clean_cut(text: str, max_chars: int, max_bytes: int):
+    window = _trim_utf8(text, max_chars, max_bytes)
+    if len(window) >= len(text):
+        return window, ""
+    half = len(window) // 2
+    cut = -1
+    for sep in ("\n\n", "\n"):
+        pos = window.rfind(sep, half)
+        if pos >= half:
+            cut = pos
+            break
+    if cut <= 0:
+        cut = len(window)
+    head = text[:cut]
+    tail = text[cut:].lstrip("\n")
+    if not head:
+        head = text[:1]
+        tail = text[1:]
+    return head, tail
+
+
+def make_anchor_summary(text: str, max_chars: int = DEFAULT_ANCHOR_SUMMARY_CHARS,
+                        max_bytes: int = MAX_ANCHOR_SUMMARY_BYTES, has_thread_detail: bool = True):
+    formatted = format_feishu_markdown(text)
+    if len(formatted) <= max_chars and len(formatted.encode("utf-8")) <= max_bytes:
+        return formatted, False
+    suffix = f"\n\n> 📖 完整内容（共 {len(formatted)} 字）已折叠进话题回复" if has_thread_detail else ""
+    reserve_chars = len(suffix) + 16
+    reserve_bytes = len(suffix.encode("utf-8")) + 32
+    head, _ = _clean_cut(formatted, max(1, max_chars - reserve_chars), max(64, max_bytes - reserve_bytes))
+    fence_len, _ = _fence_state(head)
+    body = head.rstrip() + "…"
+    if fence_len:
+        body += "\n" + ("`" * fence_len)
+    return body + suffix, True
+
+
+def split_body_chunks(text: str, max_chars: int = DEFAULT_MAX_BODY_CHARS,
+                      max_bytes: int = MAX_CARD_BODY_BYTES, max_chunks: int = MAX_BODY_CHUNKS):
+    formatted = format_feishu_markdown(text)
+    if not formatted:
+        return [""]
+    chunks = []
+    remaining = formatted
+    safe_chars = max(1, max_chars - 64)
+    safe_bytes = max(128, max_bytes - 192)
+    while remaining:
+        head, tail = _clean_cut(remaining, safe_chars, safe_bytes)
+        if not tail:
+            chunks.append(head.rstrip())
+            break
+        fence_len, lang = _fence_state(head)
+        ticks = "`" * fence_len if fence_len else ""
+        piece = head.rstrip() + (f"\n{ticks}" if fence_len else "")
+        if len(chunks) + 1 >= max_chunks:
+            piece += f"\n\n…（剩余约 {len(tail)} 字已省略，请在本地终端查看完整输出）"
+            chunks.append(piece)
+            break
+        chunks.append(piece)
+        remaining = (f"{ticks}{lang}\n" + tail) if fence_len else tail
+    return chunks or [""]
+
+
 def build_card(title, subtitle, body, template="blue", footer="") -> Dict[str, Any]:
     elements = [{"tag": "markdown", "content": (f"**{subtitle}**\n" if subtitle else "") + body}]
     if footer:
@@ -238,8 +376,8 @@ def build_session_anchor_card(title, subtitle, body, template="blue", history=No
 
 
 def commander_footer(commander_id, conversation_id, threaded=False):
-    hint = "点开话题直接回复，或引用卡片即可转发给该 Commander" if threaded else "直接回复本条消息即可转发给该 Commander"
-    return f"💬 {hint} · {commander_id or conversation_id[:8]}"
+    hint = "点下方「回复话题」或右上角回复即可转发给该 Commander" if threaded else "直接回复本条消息即可转发给该 Commander"
+    return f"↩ {hint} · {commander_id or conversation_id[:8]}"
 
 
 def _message_result(response):
@@ -303,7 +441,8 @@ def send_webhook_card(webhook_url, secret, title, subtitle, body, template="blue
     try:
         if not webhook_url:
             raise ValueError("No Feishu webhook configured")
-        payload = {"msg_type": "interactive", "card": build_card(title, subtitle, body, template)}
+        safe_body, _ = make_anchor_summary(body, DEFAULT_MAX_BODY_CHARS, MAX_CARD_BODY_BYTES, has_thread_detail=False)
+        payload = {"msg_type": "interactive", "card": build_card(title, subtitle, safe_body, template)}
         if secret:
             ts = str(int(time.time()))
             digest = hmac.new(f"{ts}\n{secret}".encode("utf-8"), digestmod=hashlib.sha256).digest()
@@ -348,22 +487,47 @@ def save_session_thread(chat_id, conversation_id, info) -> None:
         _save_session_thread(chat_id, conversation_id, info)
 
 
+def _chunk_card(title, subtitle, chunk, index, total, template, footer):
+    chunk_title = f"{title} ({index}/{total})" if total > 1 else title
+    chunk_subtitle = subtitle if index == 1 else ""
+    chunk_footer = footer if index == total else f"第 {index}/{total} 段 · 续见下条"
+    return build_card(chunk_title, chunk_subtitle, chunk, template, chunk_footer)
+
+
 def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, commander_id, commander_title,
                          title, subtitle, body, template, event_type, footer, reply_to_message_id="", force_feishu=False):
     fs = cfg.get("feishu") or {}
     mode = normalize_delivery_mode(fs.get("delivery_mode"))
     domain = fs.get("domain", "feishu")
+    anchor_limit = _positive_int(fs.get("anchor_summary_chars"), DEFAULT_ANCHOR_SUMMARY_CHARS, 120, 4000)
+    chunk_limit = _positive_int(fs.get("max_body_chars"), DEFAULT_MAX_BODY_CHARS, 400, 8000)
     route = {"conversation_id": conversation_id, "project_root": str(project_root),
              "commander_id": commander_id, "commander_title": commander_title, "chat_id": chat_id}
-    card = build_card(title, subtitle, body, template, footer)
+    formatted = format_feishu_markdown(body)
+    chunks = split_body_chunks(formatted, chunk_limit, MAX_CARD_BODY_BYTES)
     if mode == "stream":
-        result = reply_app_message(token, reply_to_message_id, card, "interactive", domain) if reply_to_message_id else {}
-        if not result.get("ok"):
-            result = send_app_card(token, chat_id, card, domain)
-        if result.get("ok"):
+        first_id = ""
+        last_result = {}
+        for idx, chunk in enumerate(chunks, 1):
+            card = _chunk_card(title, subtitle, chunk, idx, len(chunks), template, footer)
+            target_reply = reply_to_message_id if idx == 1 else first_id
+            result = reply_app_message(token, target_reply, card, "interactive", domain) if target_reply else {}
+            if not result.get("ok"):
+                result = send_app_card(token, chat_id, card, domain)
+            if not result.get("ok"):
+                return result
             record_message_route(result["message_id"], route)
-            return {**result, "root_message_id": result["message_id"]}
-        return result
+            if idx == 1:
+                first_id = result["message_id"]
+            last_result = result
+        return {**last_result, "root_message_id": first_id}
+
+    if mode == "thread":
+        anchor_body, was_summarized = make_anchor_summary(formatted, anchor_limit, MAX_ANCHOR_SUMMARY_BYTES,
+                                                          has_thread_detail=True)
+    else:
+        anchor_body, was_summarized = make_anchor_summary(formatted, chunk_limit, MAX_CARD_BODY_BYTES,
+                                                          has_thread_detail=False)
 
     # Serialize the entire anchor read/PATCH/create/write operation across hook
     # processes and bridge threads so simultaneous events cannot create two roots
@@ -374,13 +538,13 @@ def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, com
         history = session.get("history", [])
         if not isinstance(history, list):
             history = []
-        preview = " ".join(body.split())
+        preview = " ".join(formatted.split())
         if len(preview) > 80:
             preview = preview[:79].rstrip() + "…"
         label = {"question": "❓ 提问", "error": "❌ 异常", "turn_done": "✅ 完成",
                  "codex_worker": "🔧 Codex"}.get(event_type, event_type)
         history = [*history, f"{time.strftime('%H:%M')} {label} · {preview}"][-5:]
-        anchor = build_session_anchor_card(title, subtitle, body, template, history, footer)
+        anchor = build_session_anchor_card(title, subtitle, anchor_body, template, history, footer)
         updated = bool(root_id and update_app_card(token, root_id, anchor, domain).get("ok"))
         if not updated:
             result = send_app_card(token, chat_id, anchor, domain)
@@ -391,25 +555,39 @@ def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, com
         record_message_route(root_id, route)
 
     urgent = event_type in ("question", "error") or force_feishu
-    if updated and mode == "thread" and urgent:
+    if mode == "thread" and (was_summarized or (updated and urgent)):
         # Always post threaded updates under the session's root anchor so a
         # top-level quote-reply cannot spawn an orphan second thread.
-        result = reply_app_message_threaded(token, root_id, card, "interactive", domain)
-        if not result.get("ok") and reply_to_message_id and reply_to_message_id != root_id:
-            result = reply_app_message(token, reply_to_message_id, card, "interactive", domain)
-        if not result.get("ok"):
-            return result
-        record_message_route(result["message_id"], route)
-        return {**result, "root_message_id": root_id}
+        last_result = {}
+        fallback_target = ""
+        for idx, chunk in enumerate(chunks, 1):
+            card = _chunk_card(title, subtitle, chunk, idx, len(chunks), template, footer)
+            if fallback_target:
+                result = reply_app_message(token, fallback_target, card, "interactive", domain)
+            else:
+                result = reply_app_message_threaded(token, root_id, card, "interactive", domain)
+                if not result.get("ok") and idx == 1 and reply_to_message_id and reply_to_message_id != root_id:
+                    result = reply_app_message(token, reply_to_message_id, card, "interactive", domain)
+                    if result.get("ok"):
+                        fallback_target = reply_to_message_id
+            if not result.get("ok"):
+                return result
+            record_message_route(result["message_id"], route)
+            last_result = result
+        return {**last_result, "root_message_id": root_id}
     if updated and mode == "card_only" and force_feishu:
         target_id = reply_to_message_id or root_id
-        result = reply_app_message(token, target_id, card, "interactive", domain)
-        if not result.get("ok") and reply_to_message_id and reply_to_message_id != root_id:
-            result = reply_app_message(token, root_id, card, "interactive", domain)
-        if not result.get("ok"):
-            return result
-        record_message_route(result["message_id"], route)
-        return {**result, "root_message_id": root_id}
+        last_result = {}
+        for idx, chunk in enumerate(chunks, 1):
+            card = _chunk_card(title, subtitle, chunk, idx, len(chunks), template, footer)
+            result = reply_app_message(token, target_id, card, "interactive", domain)
+            if not result.get("ok") and reply_to_message_id and reply_to_message_id != root_id:
+                result = reply_app_message(token, root_id, card, "interactive", domain)
+            if not result.get("ok"):
+                return result
+            record_message_route(result["message_id"], route)
+            last_result = result
+        return {**last_result, "root_message_id": root_id}
     return {"ok": True, "message_id": root_id, "root_message_id": root_id}
 
 

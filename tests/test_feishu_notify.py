@@ -271,7 +271,7 @@ class FeishuTests(unittest.TestCase):
             reply.assert_not_called()
             root_route = dict(self.target, chat_id="example-chat")
             self.assertEqual(client.lookup_message_route("root"), root_route)
-            self.assertIn("点开话题直接回复", send.call_args.args[2]["elements"][-1]["elements"][0]["content"])
+            self.assertIn("回复话题", send.call_args.args[2]["elements"][-1]["elements"][0]["content"])
             for event in ("turn_done", "codex_worker"):
                 self.assertEqual(self.deliver_session(event)["message_id"], "root")
             self.assertEqual(update.call_count, 2)
@@ -600,20 +600,50 @@ class FeishuTests(unittest.TestCase):
                             feishu_reply_chat_id="incoming-chat", bridge_reply_at=time.time())
         with patch.object(notify, "spawn_delivery") as spawn, \
              patch.object(notify, "extract_last_assistant_text", return_value="Done"):
+            # Even with fullyIdle=False (background watcher active), a Stop turn
+            # delivers the forced Feishu reply once and marks background status.
             self.hook("Stop", fullyIdle=False)
-            spawn.assert_not_called()
-            self.assertTrue(notify.load_state(self.conv)["feishu_force_reply_once"])
-            self.hook("Stop")
             self.assertEqual(spawn.call_args.args[2:4], ("Done", "turn_done"))
+            self.assertIn("后台任务运行中", spawn.call_args.args[1])
             self.assertFalse(spawn.call_args.args[-1])
             self.assertEqual(spawn.call_args.kwargs, {"chat_id": "incoming-chat", "reply_to_message_id": "om_incoming",
                                                      "force_feishu": True})
+            # Subsequent Stop with started_at==0 and same reply does not double-send.
             self.hook("Stop")
             spawn.assert_called_once()
         state = notify.load_state(self.conv)
         self.assertFalse(state["feishu_force_reply_once"])
         self.assertEqual(state["feishu_reply_message_id"], "")
         self.assertEqual(state["feishu_reply_chat_id"], "")
+
+    def test_stop_with_background_tasks_notifies_questions_errors_and_long_turns(self):
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="是否取消 24919？"):
+            self.hook("PreInvocation", invocationNum=1, lastUserInput="check")
+            self.hook("Stop", fullyIdle=False)
+            self.assertEqual(spawn.call_count, 1)
+            self.assertEqual(spawn.call_args.args[3], "question")
+            self.assertIn("后台任务运行中", spawn.call_args.args[1])
+            # Duplicate Stop with no new PreInvocation is suppressed.
+            self.hook("Stop", fullyIdle=True)
+            self.assertEqual(spawn.call_count, 1)
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="已提交监控"):
+            # Short non-question turn with fullyIdle=False stays quiet.
+            notify.update_state(self.conv, started_at=time.time() - 5)
+            self.hook("Stop", fullyIdle=False)
+            spawn.assert_not_called()
+            # Long turn >= 20s with fullyIdle=False notifies turn_done.
+            notify.update_state(self.conv, started_at=time.time() - 25)
+            self.hook("Stop", fullyIdle=False)
+            self.assertEqual(spawn.call_count, 1)
+            self.assertEqual(spawn.call_args.args[3], "turn_done")
+            self.assertIn("后台任务运行中", spawn.call_args.args[1])
+            # Error with fullyIdle=False notifies error.
+            self.hook("Stop", fullyIdle=False, terminationReason="ERROR", error="Boom")
+            self.assertEqual(spawn.call_count, 2)
+            self.assertEqual(spawn.call_args.args[3], "error")
+            self.assertIn("后台任务运行中", spawn.call_args.args[1])
 
     def test_force_reply_expiry_cancel_and_error(self):
         with patch.object(notify, "spawn_delivery") as spawn, \
@@ -648,8 +678,8 @@ class FeishuTests(unittest.TestCase):
             self.assertEqual(notify.main(), 0)
             token, message, card, msg_type, domain = reply.call_args.args
             self.assertEqual((token, message, msg_type, domain), ("fake-token", "om_incoming", "interactive", "feishu"))
-            self.assertEqual(len(card["elements"][0]["content"]), 800)
-            self.assertTrue(card["elements"][0]["content"].startswith("First line\n"))
+            # 911-char body is no longer truncated at 800 chars.
+            self.assertEqual(card["elements"][0]["content"], body)
             self.assertEqual(len(mac.call_args.args[2]), 120)
             self.assertEqual(client.lookup_message_route("om_reply"), dict(self.target, chat_id="other-chat"))
             send.assert_not_called()
@@ -671,6 +701,111 @@ class FeishuTests(unittest.TestCase):
             self.assertEqual(command[command.index("--reply-to-message-id") + 1], "om_incoming")
             self.assertEqual(command[command.index("--chat-id") + 1], "other-chat")
             self.assertIn("--force-feishu", command)
+            # Long bodies (> 1000 chars) pass via a private temp --body-file.
+            long_body = "长正文\n" + "字" * 1500
+            notify.spawn_delivery("Title", "Sub", long_body)
+            long_cmd = popen.call_args.args[0]
+            self.assertIn("--body-file", long_cmd)
+            body_file = Path(long_cmd[long_cmd.index("--body-file") + 1])
+            self.assert_private(body_file)
+            self.assertEqual(body_file.read_text(encoding="utf-8"), long_body)
+            with patch.object(sys, "argv", ["notify_user.py", "--deliver", "--body-file", str(body_file)]), \
+                 patch.object(notify, "deliver_now") as deliver:
+                self.assertEqual(notify.main(), 0)
+                self.assertEqual(deliver.call_args.args[2], long_body)
+            self.assertFalse(body_file.exists())
+
+    def test_markdown_heading_conversion_summary_and_chunked_thread_delivery(self):
+        md = "### C#\n```inline```\n### 标题一\n普通正文\n```python\n# code comment\nx = 1\n```\n## **已是粗体**"
+        formatted = client.format_feishu_markdown(md)
+        self.assertIn("**C#**", formatted)
+        self.assertIn("```inline```", formatted)
+        self.assertIn("**标题一**", formatted)
+        self.assertIn("# code comment", formatted)
+        self.assertIn("**已是粗体**", formatted)
+        self.assertNotIn("****", formatted)
+        # Anchor summary cut inside a code fence puts ellipsis BEFORE closing ``` and preserves note.
+        fenced_long = "```python\n" + ("print('line')\n" * 60) + "```"
+        summary, was_sum = client.make_anchor_summary(fenced_long, max_chars=240, has_thread_detail=True)
+        self.assertTrue(was_sum)
+        self.assertNotIn("```…", summary)
+        self.assertIn("…\n```", summary)
+        self.assertEqual(summary.count("```"), 2)
+        self.assertIn("已折叠进话题回复", summary)
+        # Long body (> 500 chars) on brand-new anchor puts summary on anchor and full text in thread.
+        long_text = "### 结论\n" + ("这是一段很长的分析内容。\n" * 60)
+        with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "root"}) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
+             patch.object(client, "reply_app_message_threaded", return_value={"ok": True, "message_id": "detail-1"}) as reply:
+            res = self.deliver_session("turn_done", body=long_text)
+            self.assertEqual(res, {"ok": True, "message_id": "detail-1", "root_message_id": "root"})
+            send.assert_called_once()
+            update.assert_not_called()
+            reply.assert_called_once()
+            anchor_md = send.call_args.args[2]["elements"][0]["content"]
+            thread_md = reply.call_args.args[2]["elements"][0]["content"]
+            self.assertIn("已折叠进话题回复", anchor_md)
+            self.assertLess(len(anchor_md), 650)
+            self.assertEqual(thread_md, "**Subtitle**\n" + client.format_feishu_markdown(long_text))
+            self.assertEqual(client.lookup_message_route("detail-1"), dict(self.target, chat_id="example-chat"))
+        # Multi-chunk body (> 4000 chars) with code fence splits cleanly across threaded cards.
+        code_block = "```python\n" + ("print('hello world')\n" * 260) + "```"
+        chunks = client.split_body_chunks(code_block, max_chars=2000, max_bytes=20000)
+        self.assertGreaterEqual(len(chunks), 3)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk.encode("utf-8")), 20000)
+            self.assertEqual(chunk.count("```") % 2, 0)
+        with patch.object(client, "update_app_card", return_value={"ok": True}), \
+             patch.object(client, "reply_app_message_threaded", side_effect=[
+                 {"ok": True, "message_id": f"chunk-{i}"} for i in range(1, 10)]) as reply:
+            self.cfg["feishu"]["max_body_chars"] = 2000
+            res = self.deliver_session("question", body=code_block)
+            self.assertTrue(res["ok"])
+            self.assertEqual(reply.call_count, len(chunks))
+            first_card = reply.call_args_list[0].args[2]
+            last_card = reply.call_args_list[-1].args[2]
+            self.assertIn(f"(1/{len(chunks)})", first_card["header"]["title"]["content"])
+            self.assertIn(f"({len(chunks)}/{len(chunks)})", last_card["header"]["title"]["content"])
+            self.assertIn("续见下条", first_card["elements"][-1]["elements"][0]["content"])
+            self.assertIn("cmd-3", last_card["elements"][-1]["elements"][0]["content"])
+            self.assertEqual(client.lookup_message_route(f"chunk-{len(chunks)}"),
+                             dict(self.target, chat_id="example-chat"))
+        # Thread fallback persists across all remaining chunks if root_id cannot be replied to.
+        with patch.object(client, "update_app_card", return_value={"ok": True}), \
+             patch.object(client, "reply_app_message_threaded", return_value={"ok": False, "error": "root gone"}) as th, \
+             patch.object(client, "reply_app_message", side_effect=[
+                 {"ok": True, "message_id": f"fb-{i}"} for i in range(1, 10)]) as fb:
+            res = self.deliver_session("question", body=code_block, reply_to_message_id="incoming-msg")
+            self.assertTrue(res["ok"])
+            self.assertEqual(th.call_count, 1)
+            self.assertEqual(fb.call_count, len(chunks))
+            self.assertTrue(all(c.args[1] == "incoming-msg" for c in fb.call_args_list))
+
+    def test_body_file_only_unlinks_owned_temp_files_and_ask_suppressed_dedup(self):
+        external = self.root / "keep_me.txt"
+        external.write_text("important", encoding="utf-8")
+        with patch.object(sys, "argv", ["notify_user.py", "--deliver", "--body-file", str(external)]), \
+             patch.object(notify, "deliver_now") as deliver:
+            self.assertEqual(notify.main(), 0)
+            self.assertEqual(deliver.call_args.args[2], "important")
+        self.assertTrue(external.exists())
+        # Question suppressed by recent ask_question records sig so delayed Stop does not re-notify.
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="选哪一个？"):
+            notify.update_state(self.conv, started_at=time.time() - 3, notified_ask_at=time.time())
+            self.hook("Stop", fullyIdle=False)
+            spawn.assert_not_called()
+            notify.update_state(self.conv, notified_ask_at=time.time() - 30)
+            self.hook("Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL")
+            spawn.assert_not_called()
+
+    def test_extract_last_assistant_text_handles_large_jsonl_entries(self):
+        transcript = self.root / "transcript.jsonl"
+        big_reply = "长回复开头\n" + ("测" * 20000) + "\n结尾？"
+        entry = {"type": "PLANNER_RESPONSE", "content": big_reply, "thinking": "x" * 20000}
+        transcript.write_text(json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.assertGreater(transcript.stat().st_size, 32768)
+        self.assertEqual(notify.extract_last_assistant_text(str(transcript)), big_reply)
 
     def test_stop_event_classification_and_bridge_suppression(self):
         self.hook("PreInvocation", invocationNum=1, lastUserInput="Hello")
