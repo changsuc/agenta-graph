@@ -785,6 +785,30 @@ class FeishuTests(unittest.TestCase):
             self.assertIn("/list", reply.call_args.args[1])
         self.assertEqual(client.read_json(bridge.STATUS_PATH)["messages_handled"], 6)
 
+    def test_group_unmentioned_chatter_ignored_while_topic_reply_works_without_mention(self):
+        self.cfg["feishu"]["allowed_open_ids"] = ["ou_example"]
+        self.save_config()
+        client.record_message_route("root-card", self.target)
+        bot = bridge.FeishuBridge(self.cfg)
+        with patch.object(bot, "reply", return_value={"ok": True, "message_id": "r"}) as reply, \
+             patch.object(bot, "resume") as resume:
+            # Top-level unmentioned group chatter -> silently ignored
+            ev1 = self.event("随口聊一句")["event"]
+            ev1["message"]["chat_type"] = "group"
+            bot.handle_message(ev1["message"], ev1["sender"])
+            reply.assert_not_called()
+            resume.assert_not_called()
+            # Unmentioned reply inside a known Commander topic -> routed directly!
+            ev2 = self.event("继续执行", message_id="m2")["event"]
+            ev2["message"].update(chat_type="group", root_id="root-card")
+            bot.handle_message(ev2["message"], ev2["sender"])
+            resume.assert_called_once_with("m2", "example-chat", self.target, "继续执行", self.cfg)
+            # Top-level mentioned group message -> handled (asks for target if none pinned)
+            ev3 = self.event("@_user_1 收到", message_id="m3")["event"]
+            ev3["message"]["chat_type"] = "group"
+            bot.handle_message(ev3["message"], ev3["sender"])
+            self.assertIn("/list", reply.call_args.args[1])
+
     def test_empty_allowlist_is_fail_closed_and_no_route_asks_for_target(self):
         bot = bridge.FeishuBridge(self.cfg)
         with patch.object(bot, "reply") as reply, patch.object(bot, "resume") as resume:

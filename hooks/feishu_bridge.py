@@ -124,6 +124,17 @@ def field(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+def has_mention(message):
+    if field(message, "mentions"):
+        return True
+    try:
+        content = json.loads(field(message, "content", ""))
+        raw = content.get("text", "") if isinstance(content, dict) else ""
+        return bool(isinstance(raw, str) and re.search(r"@_user_\d+(?![0-9A-Za-z_])", raw))
+    except (ValueError, TypeError):
+        return False
+
+
 def message_text(message):
     if field(message, "message_type") != "text":
         return ""
@@ -315,7 +326,15 @@ class FeishuBridge:
             elif command == "/use":
                 self.use_target(cfg, message_id, chat_id, argument.strip(), threaded=threaded)
             else:
-                target = resolve_target(cfg, chat_id, field(message, "parent_id"), field(message, "root_id"))
+                parent_id = field(message, "parent_id")
+                root_id = field(message, "root_id")
+                in_thread_route = any(
+                    valid_target(feishu.lookup_message_route(mid))
+                    for mid in (parent_id, root_id) if mid
+                )
+                if field(message, "chat_type", "") == "group" and not in_thread_route and not has_mention(message):
+                    return
+                target = resolve_target(cfg, chat_id, parent_id, root_id)
                 if not target:
                     self.reply(message_id, "请直接回复某个 Commander 卡片，或使用 /list 后运行 /use <id> 选择目标。", threaded=threaded)
                 else:
