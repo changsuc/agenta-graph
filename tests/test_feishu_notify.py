@@ -44,6 +44,7 @@ class FeishuTests(unittest.TestCase):
         self.workflow.parent.mkdir()
         self.write_workflow([dict(self.commander, conversation_id=self.conv)])
         for module, attr, value in (
+            (client, "AGY_HOME", self.root / "agy"),
             (client, "CONFIG_PATH", self.root / "notify.json"),
             (client, "TOKEN_CACHE_PATH", self.root / "token.json"),
             (client, "MESSAGE_MAP_PATH", self.root / "messages.json"),
@@ -572,7 +573,8 @@ class FeishuTests(unittest.TestCase):
             self.assertEqual(self.hook("PreToolUse", toolCall={"name": "ask_question", "args": {"questions": [
                 {"question": "Which?", "options": [{"label": "One"}, "Two", "Three", "Four"]}]}}), {"decision": "allow"})
             title, _, body, event, project, conv = spawn.call_args.args
-            self.assertIn("cmd-3 · Research", title)
+            self.assertEqual(title, "project · Research")
+            self.assertNotIn("cmd-3", title)
             self.assertEqual(body, "Which?\n- One\n- Two\n- Three")
             self.assertEqual((event, project, conv), ("question", str(self.project), self.conv))
             self.assertGreater(notify.load_state(self.conv)["notified_ask_at"], 0)
@@ -813,7 +815,8 @@ class FeishuTests(unittest.TestCase):
         with patch.object(notify, "spawn_delivery") as spawn, patch.object(notify, "extract_last_assistant_text", return_value="Continue?"):
             self.hook("Stop")
             self.assertEqual(spawn.call_args.args[3], "question")
-            self.assertIn("cmd-3", spawn.call_args.args[0])
+            self.assertEqual(spawn.call_args.args[0], "project · Research")
+            self.assertNotIn("cmd-3", spawn.call_args.args[0])
             self.assertFalse(spawn.call_args.args[-1])
             notify.update_state(self.conv, bridge_reply_at=time.time())
             self.hook("Stop", terminationReason="ERROR", error="Problem")
@@ -979,6 +982,7 @@ class FeishuTests(unittest.TestCase):
                 self.assertIn("已转发", reply.call_args_list[-2].args[1])
                 card = reply.call_args.args[1]
                 self.assertEqual(card["header"]["template"], color)
+                self.assertEqual(card["header"]["title"]["content"], "project · Research")
                 self.assertEqual(reply.call_args.args[-1], "interactive")
                 self.assertEqual(client.lookup_message_route("reply"), dict(self.target, chat_id="example-chat"))
                 state = notify.load_state(self.conv)
@@ -1383,6 +1387,23 @@ class FeishuTests(unittest.TestCase):
                                                         has_thread_detail=True, preserve_tail=True)
         self.assertTrue(was_tsum)
         self.assertLessEqual(len(tiny_sum), 120)
+
+    def test_session_title_format_project_first_without_cmd_id_and_db_fallback(self):
+        # 1. Registered commander: "<project> · <title>" with no "Agy ..." prefix and no "cmd-N".
+        self.assertEqual(notify.commander_label(str(self.project), self.conv), "project · Research")
+        self.assertNotIn("cmd-3", notify.commander_label(str(self.project), self.conv))
+        # 2. Unregistered session falls back to CLI conversation_summaries.db title.
+        client.AGY_HOME.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(client.AGY_HOME / "conversation_summaries.db") as db:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?)", ("adhoc-conv", "large  protein\ntest"))
+        self.assertEqual(notify.commander_label(str(self.project), "adhoc-conv"), "project · large protein test")
+        # 3. Commander with empty title also falls back to DB title; otherwise project name only.
+        self.write_workflow([{"id": "cmd-9", "title": "", "role": "main", "status": "active", "conversation_id": "adhoc-conv"}])
+        self.assertEqual(notify.commander_label(str(self.project), "adhoc-conv"), "project · large protein test")
+        self.assertEqual(notify.commander_label(str(self.project), "unknown-conv"), "project")
+        self.assertEqual(notify.commander_label("", "adhoc-conv"), "Antigravity · large protein test")
+        self.assertEqual(notify.commander_label("", "unknown-conv"), "Antigravity")
 
 
 if __name__ == "__main__":

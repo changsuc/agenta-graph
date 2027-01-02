@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -162,6 +163,38 @@ def resolve_commander_info(project_root, conversation_id) -> Dict[str, Any]:
             if isinstance(commander, dict) and commander.get("conversation_id") == conversation_id:
                 return {key: commander.get(key, "") for key in ("id", "title", "role", "status")}
     return {}
+
+
+def resolve_session_title(project_root, conversation_id, fallback_title="") -> str:
+    """Resolve a human-readable session title from workflow.json, fallback, or CLI DB."""
+    commander = resolve_commander_info(project_root, conversation_id)
+    for candidate in (commander.get("title"), fallback_title):
+        title = " ".join(str(candidate or "").split())
+        if title:
+            return title
+    if conversation_id:
+        db = AGY_HOME / "conversation_summaries.db"
+        if db.is_file():
+            try:
+                with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1) as connection:
+                    row = connection.execute(
+                        "SELECT title FROM conversation_summaries WHERE conversation_id = ?",
+                        (conversation_id,),
+                    ).fetchone()
+                if row and row[0]:
+                    title = " ".join(str(row[0]).split())
+                    if title:
+                        return title
+            except (sqlite3.Error, OSError, ValueError):
+                pass
+    return ""
+
+
+def format_session_title(project_root, conversation_id, fallback_title="") -> str:
+    """Format Feishu topic/card title as '<project> · <session_title>' without cmd-N."""
+    project_name = (Path(project_root).name if project_root else "") or "Antigravity"
+    session_title = resolve_session_title(project_root, conversation_id, fallback_title)
+    return f"{project_name} · {session_title}" if session_title else project_name
 
 
 def api_base(domain: str) -> str:

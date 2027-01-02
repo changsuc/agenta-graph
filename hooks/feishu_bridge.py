@@ -413,12 +413,13 @@ class FeishuBridge:
                 response, failed = f"无法运行 agy：{exc}", True
             finally:
                 notify_user.update_state(conversation_id, bridge_reply_at=time.time(), bridge_running_until=0)
-            event_type = "error" if failed else "question" if response.rstrip().endswith(("?", "？")) else "turn_done"
+            event_type = "error" if failed else "question" if notify_user.looks_like_question(response) else "turn_done"
             template = notify_user.EVENT_TEMPLATES[event_type]
             footer = feishu.commander_footer(target.get("commander_id"), conversation_id, threaded=delivery_mode != "stream")
             if inject.get("live_elsewhere"):
                 footer += f"\n⚠️ 检测到该会话在其他终端打开，回电脑后请重新 agy -r {conversation_id[:8]} 同步"
-            card_title, subtitle = f"Agy · {title}", Path(project).name
+            card_title = feishu.format_session_title(project, conversation_id, target.get("commander_title", ""))
+            subtitle = "异常中断" if failed else ("等待你确认" if event_type == "question" else "本轮完成")
             if delivery_mode == "stream":
                 chunk_limit = feishu._positive_int(fs.get("max_body_chars"), feishu.DEFAULT_MAX_BODY_CHARS, 400, 8000)
                 chunks = feishu.split_body_chunks(response, chunk_limit, feishu.MAX_CARD_BODY_BYTES)

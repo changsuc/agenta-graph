@@ -66,10 +66,7 @@ def project_root(payload: Dict[str, Any]) -> str:
 
 
 def commander_label(project, conversation_id):
-    commander = feishu.resolve_commander_info(project, conversation_id)
-    project_name = Path(project).name if project else "Antigravity"
-    identity = " · ".join(str(commander[key]) for key in ("id", "title") if commander.get(key))
-    return " · ".join(filter(None, (project_name, identity)))
+    return feishu.format_session_title(project, conversation_id)
 
 
 def extract_last_assistant_text(transcript_path: str) -> str:
@@ -390,7 +387,7 @@ def handle_hook() -> None:
                 and (not subagent or cfg.get("notify_subagents", False))):
             project = project_root(payload)
             update_state(state_id, notified_ask_at=time.time())
-            spawn_delivery(f"Agy 等待确认 · {commander_label(project, conversation_id)}",
+            spawn_delivery(commander_label(project, conversation_id),
                            "需要你做出选择", question_body(tool_call.get("args") or {}),
                            "question", project, conversation_id)
         print(json.dumps({"decision": "allow"}))
@@ -452,7 +449,7 @@ def handle_hook() -> None:
                 if reason == "ERROR":
                     if not duplicate:
                         changes.update(last_stop_sig=sig, last_stop_at=now)
-                        delivery = ("error", " · ".join(filter(None, ("ERROR", bg_note))), err_text, skip_feishu, reply_options)
+                        delivery = ("error", " · ".join(filter(None, ("异常中断", bg_note))), err_text, skip_feishu, reply_options)
                 else:
                     ask_suppressed = has_q and now - notified_ask_at <= 10
                     if ask_suppressed and sig:
@@ -481,10 +478,7 @@ def handle_hook() -> None:
         if delivery is not None:
             event_type, subtitle, body_text, skip_feishu, reply_options = delivery
             project = project_root(payload)
-            label = commander_label(project, conversation_id)
-            title = (f"Agy 异常中断 · {label}" if event_type == "error"
-                     else f"Agy 等待回复 · {label}" if event_type == "question"
-                     else f"Agy 已完成 · {label}")
+            title = commander_label(project, conversation_id)
             spawn_delivery(title, subtitle, body_text, event_type, project, conversation_id, skip_feishu, **reply_options)
     print("{}")
 
@@ -510,7 +504,7 @@ def main() -> int:
 
     if args.test_feishu:
         label = commander_label(args.project, args.conversation_id)
-        result = deliver_feishu(load_config(), f"Agy 通知测试 · {label}", "Feishu",
+        result = deliver_feishu(load_config(), label, "Feishu 通知测试",
                                 "通知连接测试成功。", "test", args.project, args.conversation_id, args.chat_id)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 1
