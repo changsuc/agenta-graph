@@ -4,7 +4,7 @@
 
 It combines:
 - A zero-native-dependency **VS Code extension** (`extension/`) providing a Git-graph style **Workflow Map** (with native Codex + Agy/Gemini/Claude nodes, single-letter `O/G/C` provider badges, auxiliary blind-audit badges, and a live toolbar **Settings** popover), **Session Graph**, **Commander** lineage tree, **Project Todos**, and live completion notifications.
-- Five **Antigravity Skills** (`skills/`) for facts-first reading, stateless blind auditing, driving, and mapping both Codex Desktop sessions and Agy (Gemini / Claude) sessions.
+- **Antigravity Skills** (`skills/`) for facts-first reading, stateless blind auditing, driving, and mapping both Codex Desktop sessions and Agy (Gemini / Claude) sessions.
 - A lightweight **Codex Skill** (`codex-skills/audit-agy/`) so Codex can directly read and audit Agy sessions on demand.
 - An optional **notification hook** (`hooks/`) for macOS native alerts and Feishu webhooks.
 
@@ -15,6 +15,7 @@ It combines:
 - **Anti-Contamination & Blind-Review Gates**:
   - `read_session.py read --facts-first` / `--facts-only` & `summary --quarantine-prose` surface touched files, executed/failed commands, and raw artifact paths before isolated Codex prose.
   - `workflow_graph.py audit` (and `drive_codex.py mark --event audit --verdict ...`) attaches auxiliary blind-review verdicts (`pass | caution | rework | override`) directly onto existing nodes (`reviews[]`) as dashed badges + detail drawer records without adding extra flowchart nodes.
+- **Blind Review Committee (`ccs-panel`)**: Run `/ccs-panel` with `light`, `code`, `std`, `deep`, or a custom model/effort mix. The deterministic Python runner plans orthogonal reviewers, executes read-only Codex seats independently, and collects Agy research digests for an evidence-verified synthesis.
 - **Agy-to-Agy & Model Selection (`drive-agy`)**: Launch standalone resumable Agy CLI sessions (`drive_agy.py new/send --model ...`, `drive_agy.py models`, `summary`, `list -q`) or register native `invoke_subagent` conversations directly onto the Workflow Map.
 
 ## Repository Structure
@@ -32,6 +33,7 @@ agenta-graph/
 │   ├── audit-codex/            # Three-way neutral supervisor & stateless blind-review protocol
 │   ├── drive-codex/            # Drive Codex exec/Desktop sessions, reply to questions, dispatch reviews
 │   ├── drive-agy/              # Launch/resume/summarize Agy (Gemini/Claude) sessions & subagents
+│   ├── ccs-panel/              # Blind multi-model committee, deterministic runner & lens reference
 │   ├── workflow-graph/         # Maintain workflow.json, spinoffs, reviews[], todo.json, and Commanders
 │   └── project-workspace-setup/# Paired local + remote project container, worktree & AGENTS.md setup
 ├── codex-skills/               # OpenAI Codex skills -> ~/.codex/skills/
@@ -91,7 +93,17 @@ Run the offline Python regression suite from the repository root.
 python3 -m unittest discover -s tests
 ```
 
-### 4. Develop & Test the Extension
+### 4. Convene a Blind Review Committee
+
+Use `/ccs-panel std -- <review topic>` in Antigravity or inspect the roster offline.
+
+```bash
+python3 skills/ccs-panel/scripts/panel_runner.py plan --project . --preset std --topic "Review the proposed changes" --dry-run
+```
+
+See [the committee skill](skills/ccs-panel/SKILL.md) for neutral briefs, simultaneous Agy/Codex dispatch, retries, and synthesis. Run artifacts live outside the project Git tree by default, with separate input and output directories. The runner uses Python standard library modules and leaves the Workflow Map untouched.
+
+### 5. Develop & Test the Extension
 ```bash
 cd extension
 npm install

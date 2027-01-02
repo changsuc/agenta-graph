@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-SKILLS=(read-codex-session read-agy-session audit-codex drive-codex drive-agy workflow-graph project-workspace-setup)
+SKILLS=(read-codex-session read-agy-session audit-codex drive-codex drive-agy ccs-panel workflow-graph project-workspace-setup)
 CODEX_SKILLS=(audit-agy project-workspace-setup)
 HOOKS=(notify_user.py feishu_client.py feishu_bridge.py)
 
