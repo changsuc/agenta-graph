@@ -1338,7 +1338,41 @@ class FeishuTests(unittest.TestCase):
         # 3. Another session posts a newer anchor in the same group chat -> buries root-1.
         with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "other-root"}):
             self.deliver_session("turn_done", conversation_id="other-conv", body="Other session update")
-        # Routine turn_done on self.conv still patches root-1 (no spam), while urgent question bumps to root-2!
+        # Default (anchor_bump_enabled=False): NEVER spawns a new top-level topic when buried or stale;
+        # urgent questions and bg_completed patch root-1 in place and reply inside the same thread.
+        entry = client.get_session_thread("example-chat", self.conv)
+        entry["anchor_created_at"] = time.time() - 700
+        client.save_session_thread("example-chat", self.conv, entry)
+        with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "unexpected-root"}) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
+             patch.object(client, "reply_app_message_threaded", side_effect=[
+                 {"ok": True, "message_id": "th-q"}, {"ok": True, "message_id": "th-bg"}]) as reply:
+            routine = self.deliver_session("turn_done", body="普通进度汇报")
+            self.assertEqual(routine["root_message_id"], "root-1")
+            send.assert_not_called()
+            reply.assert_not_called()
+            q_same = client.deliver_session_card(
+                self.cfg, "tok", "example-chat", self.conv, str(self.project), "cmd-3", "Research",
+                "Title", "等待你确认", "请确认是否继续？", "orange", "question", "Footer", bump_anchor=False)
+            self.assertEqual(q_same["root_message_id"], "root-1")
+            self.assertEqual(q_same["message_id"], "th-q")
+            self.assertEqual(reply.call_args.args[1], "root-1")
+            self.assertEqual(reply.call_args.args[2]["header"]["title"]["content"], "等待你确认 · 请确认是否继续？")
+            self.assertNotIn("Title", reply.call_args.args[2]["header"]["title"]["content"])
+            self.assertIn("<at id=ou_user123></at>", reply.call_args.args[2]["elements"][0]["content"])
+            bg_same = client.deliver_session_card(
+                self.cfg, "tok", "example-chat", self.conv, str(self.project), "cmd-3", "Research",
+                "Title", "后台任务完成", "- [报告](file:///tmp/a.md) **全部测试通过**。", "blue", "turn_done", "Footer", bump_anchor=True)
+            self.assertEqual(bg_same["root_message_id"], "root-1")
+            self.assertEqual(bg_same["message_id"], "th-bg")
+            self.assertEqual(reply.call_args.args[1], "root-1")
+            self.assertEqual(reply.call_args.args[2]["header"]["title"]["content"], "后台任务完成 · 报告 全部测试通过。")
+            self.assertNotIn("<at id=", reply.call_args.args[2]["elements"][0]["content"])
+            send.assert_not_called()
+            self.assertEqual(update.call_count, 3)
+            self.assertEqual(reply.call_count, 2)
+        # 4. Opt-in anchor_bump_enabled=True still bumps to a fresh root card when buried or stale.
+        self.cfg["feishu"]["anchor_bump_enabled"] = True
         with patch.object(client, "send_app_card", side_effect=[
             {"ok": True, "message_id": "root-2"}, {"ok": True, "message_id": "root-3"}]) as send, \
              patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
@@ -1356,7 +1390,7 @@ class FeishuTests(unittest.TestCase):
             reply.assert_not_called()
             # Old root-1 route remains routable.
             self.assertEqual(client.lookup_message_route("root-1")["conversation_id"], self.conv)
-            # 4. Stale anchor (>= anchor_bump_seconds) with bump_anchor=True bumps even for turn_done (no @mention).
+            # Stale anchor (>= anchor_bump_seconds) with bump_anchor=True bumps even for turn_done (no @mention).
             entry = client.get_session_thread("example-chat", self.conv)
             entry["anchor_created_at"] = time.time() - 700
             client.save_session_thread("example-chat", self.conv, entry)
@@ -1366,6 +1400,7 @@ class FeishuTests(unittest.TestCase):
             self.assertEqual(bg_done["root_message_id"], "root-3")
             self.assertEqual(send.call_count, 2)
             self.assertNotIn("<at id=", send.call_args.args[2]["elements"][0]["content"])
+        self.cfg["feishu"].pop("anchor_bump_enabled", None)
         # 5. DM chat (ou_...) and mention_on_urgent=False omit <at>.
         self.assertEqual(client.urgent_mention_prefix(self.cfg, "ou_direct", "question"), "")
         self.cfg["feishu"]["mention_on_urgent"] = False
@@ -1404,6 +1439,12 @@ class FeishuTests(unittest.TestCase):
         self.assertEqual(notify.commander_label(str(self.project), "unknown-conv"), "project")
         self.assertEqual(notify.commander_label("", "adhoc-conv"), "Antigravity · large protein test")
         self.assertEqual(notify.commander_label("", "unknown-conv"), "Antigravity")
+        # 4. In-thread reply title strips markdown noise, truncates long text, and falls back cleanly.
+        self.assertEqual(client._thread_reply_title("本轮完成", "```python\nprint('ok')\n```", "proj"), "本轮完成 · print('ok')")
+        long_title = client._thread_reply_title("等待确认", "很长的正文内容" * 10, "proj")
+        self.assertTrue(long_title.startswith("等待确认 · ") and long_title.endswith("…"))
+        self.assertLessEqual(len(long_title), 45)
+        self.assertEqual(client._thread_reply_title("", "", "proj · title"), "proj · title")
 
 
 if __name__ == "__main__":

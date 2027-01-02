@@ -601,6 +601,31 @@ def save_session_thread(chat_id, conversation_id, info) -> None:
         _save_session_thread(chat_id, conversation_id, info)
 
 
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_MD_FENCE_TAG_RE = re.compile(r"```[A-Za-z0-9_+-]*")
+
+
+def _thread_reply_title(subtitle: str, formatted_body: str, fallback_title: str) -> str:
+    """Build a compact preview title for in-thread reply cards (sidebar line 2)."""
+    lead = " ".join(str(subtitle or "").split())
+    text = _MD_LINK_RE.sub(r"\1", str(formatted_body or ""))
+    text = _MD_FENCE_TAG_RE.sub(" ", text)
+    lines = []
+    for raw_line in text.splitlines():
+        cleaned = re.sub(r"^\s*(?:[>#*+-]+|\d+[.)])\s+", "", raw_line).strip()
+        cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+        if cleaned:
+            lines.append(cleaned)
+        if sum(len(item) for item in lines) >= 60:
+            break
+    snippet = " ".join(" ".join(lines).split())
+    if len(snippet) > 36:
+        snippet = snippet[:35].rstrip() + "…"
+    if lead and snippet:
+        return f"{lead} · {snippet}"
+    return lead or snippet or fallback_title
+
+
 def _chunk_card(title, subtitle, chunk, index, total, template, footer):
     chunk_title = f"{title} ({index}/{total})" if total > 1 else title
     chunk_subtitle = subtitle if index == 1 else ""
@@ -670,7 +695,14 @@ def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, com
         label = {"question": "❓ 提问", "error": "❌ 异常", "turn_done": "✅ 完成",
                  "codex_worker": "🔧 Codex"}.get(event_type, event_type)
         history = [*history, f"{time.strftime('%H:%M')} {label} · {preview}"][-5:]
-        bump_eligible = mode == "thread" and (event_type in ("question", "error") or bump_anchor)
+        # Spawning a new top-level card creates a separate topic in Feishu's
+        # sidebar/topic group and floods the chat list. Keep one persistent
+        # topic per session by default: urgent updates patch the existing anchor
+        # and post a threaded reply under root_id (which naturally floats the
+        # existing topic to the top with an unread badge and @mention). Only
+        # create a new root card on bump when explicitly opted in.
+        bump_enabled = bool(fs.get("anchor_bump_enabled", False))
+        bump_eligible = bump_enabled and mode == "thread" and (event_type in ("question", "error") or bump_anchor)
         buried_by_other = False
         if root_id and bump_eligible:
             prefix = f"{chat_id}::"
@@ -707,11 +739,12 @@ def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, com
         # Add @mention on chunk 1 only when the anchor was patched in-place
         # (a freshly created/bumped anchor already included the mention).
         thread_mention = mention if updated else ""
+        reply_title = _thread_reply_title(subtitle, formatted, title)
         last_result = {}
         fallback_target = ""
         for idx, chunk in enumerate(chunks, 1):
             piece = f"{thread_mention}\n{chunk}" if (idx == 1 and thread_mention) else chunk
-            card = _chunk_card(title, subtitle, piece, idx, len(chunks), template, footer)
+            card = _chunk_card(reply_title, subtitle, piece, idx, len(chunks), template, footer)
             if fallback_target:
                 result = reply_app_message(token, fallback_target, card, "interactive", domain)
             else:
