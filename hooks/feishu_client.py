@@ -25,10 +25,14 @@ LIVE_SESSIONS_PATH = AGY_HOME / "feishu_live_sessions.json"
 INBOX_DIR = AGY_HOME / "feishu_inbox"
 DOMAINS = {"feishu": "https://open.feishu.cn", "lark": "https://open.larksuite.com"}
 DEFAULT_ANCHOR_SUMMARY_CHARS = 500
+DEFAULT_QUESTION_ANCHOR_CHARS = 900
+DEFAULT_ANCHOR_BUMP_SECONDS = 600
 DEFAULT_MAX_BODY_CHARS = 4000
 MAX_ANCHOR_SUMMARY_BYTES = 3000
+MAX_QUESTION_ANCHOR_BYTES = 5000
 MAX_CARD_BODY_BYTES = 20000
 MAX_BODY_CHUNKS = 6
+_OPEN_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]+$")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$")
 _OPEN_FENCE_RE = re.compile(r"^\s{0,3}(`{3,})([^`]*)$")
 _CLOSE_FENCE_RE = re.compile(r"^\s{0,3}(`{3,})\s*$")
@@ -93,7 +97,7 @@ def json_lock(path: Path):
 def load_config() -> Dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     raw = read_json(CONFIG_PATH)
-    for key in ("enabled", "min_turn_seconds", "notify_on_question"):
+    for key in ("enabled", "min_turn_seconds", "notify_on_question", "notify_subagents"):
         if key in raw:
             cfg[key] = raw[key]
     for section in ("macos", "feishu"):
@@ -313,20 +317,97 @@ def _clean_cut(text: str, max_chars: int, max_bytes: int):
     return head, tail
 
 
+def _clean_tail_cut(text: str, max_chars: int, max_bytes: int) -> str:
+    """Return a clean trailing excerpt from text within char/byte limits."""
+    if not text or max_chars <= 0 or max_bytes <= 0:
+        return ""
+    tail = text[-max_chars:]
+    if len(tail.encode("utf-8")) > max_bytes:
+        lo, hi = 0, len(tail)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if len(tail[mid:].encode("utf-8")) <= max_bytes:
+                hi = mid
+            else:
+                lo = mid + 1
+        tail = tail[lo:]
+    if len(tail) >= len(text):
+        return tail.lstrip("\n")
+    half = len(tail) // 2
+    for sep in ("\n\n", "\n"):
+        pos = tail.find(sep, 0, half)
+        if pos != -1:
+            candidate = tail[pos + len(sep):].lstrip("\n")
+            if candidate:
+                tail = candidate
+                break
+    return tail.strip()
+
+
 def make_anchor_summary(text: str, max_chars: int = DEFAULT_ANCHOR_SUMMARY_CHARS,
-                        max_bytes: int = MAX_ANCHOR_SUMMARY_BYTES, has_thread_detail: bool = True):
+                        max_bytes: int = MAX_ANCHOR_SUMMARY_BYTES, has_thread_detail: bool = True,
+                        preserve_tail: bool = False):
     formatted = format_feishu_markdown(text)
     if len(formatted) <= max_chars and len(formatted.encode("utf-8")) <= max_bytes:
         return formatted, False
     suffix = f"\n\n> 📖 完整内容（共 {len(formatted)} 字）已折叠进话题回复" if has_thread_detail else ""
     reserve_chars = len(suffix) + 16
     reserve_bytes = len(suffix.encode("utf-8")) + 32
-    head, _ = _clean_cut(formatted, max(1, max_chars - reserve_chars), max(64, max_bytes - reserve_bytes))
+    avail_chars = max(1, max_chars - reserve_chars)
+    avail_bytes = max(64, max_bytes - reserve_bytes)
+    if preserve_tail and avail_chars >= 180 and avail_bytes >= 360:
+        sep = "\n…\n\n"
+        usable_chars = avail_chars - len(sep) - 12
+        usable_bytes = avail_bytes - len(sep.encode("utf-8")) - 24
+        head_chars = max(60, int(usable_chars * 0.35))
+        head_bytes = max(120, int(usable_bytes * 0.35))
+        head, rest = _clean_cut(formatted, head_chars, head_bytes)
+        fence_len, _ = _fence_state(head)
+        head_block = head.rstrip()
+        if fence_len:
+            head_block += "\n" + ("`" * fence_len)
+        tail_chars = max(80, usable_chars - len(head_block))
+        tail_bytes = max(160, usable_bytes - len(head_block.encode("utf-8")))
+        tail_block = _clean_tail_cut(rest, tail_chars, tail_bytes)
+        if tail_block:
+            tail_pos = formatted.rfind(tail_block)
+            entry_fence, entry_lang = _fence_state(formatted[:tail_pos]) if tail_pos > 0 else (0, "")
+            if entry_fence:
+                tail_block = ("`" * entry_fence) + entry_lang + "\n" + tail_block
+            exit_fence, _ = _fence_state(tail_block)
+            if exit_fence:
+                tail_block = tail_block.rstrip() + "\n" + ("`" * exit_fence)
+            combined = head_block + sep + tail_block + suffix
+            if len(combined) <= max_chars and len(combined.encode("utf-8")) <= max_bytes:
+                return combined, True
+    head, _ = _clean_cut(formatted, avail_chars, avail_bytes)
     fence_len, _ = _fence_state(head)
     body = head.rstrip() + "…"
     if fence_len:
         body += "\n" + ("`" * fence_len)
     return body + suffix, True
+
+
+def urgent_mention_prefix(cfg, chat_id: str, event_type: str) -> str:
+    """Return Feishu Card v1 <at> tags for urgent events in group chats."""
+    if event_type not in ("question", "error"):
+        return ""
+    if not chat_id or chat_id.startswith(("ou_", "user:")):
+        return ""
+    fs = cfg.get("feishu") or {}
+    if not fs.get("mention_on_urgent", True):
+        return ""
+    open_ids = fs.get("allowed_open_ids")
+    if not isinstance(open_ids, list):
+        return ""
+    seen = []
+    for item in open_ids:
+        uid = str(item or "").strip()
+        if _OPEN_ID_RE.fullmatch(uid) and uid not in seen:
+            seen.append(uid)
+            if len(seen) >= 3:
+                break
+    return " ".join(f"<at id={uid}></at>" for uid in seen)
 
 
 def split_body_chunks(text: str, max_chars: int = DEFAULT_MAX_BODY_CHARS,
@@ -495,12 +576,19 @@ def _chunk_card(title, subtitle, chunk, index, total, template, footer):
 
 
 def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, commander_id, commander_title,
-                         title, subtitle, body, template, event_type, footer, reply_to_message_id="", force_feishu=False):
+                         title, subtitle, body, template, event_type, footer, reply_to_message_id="",
+                         force_feishu=False, bump_anchor=False):
     fs = cfg.get("feishu") or {}
     mode = normalize_delivery_mode(fs.get("delivery_mode"))
     domain = fs.get("domain", "feishu")
-    anchor_limit = _positive_int(fs.get("anchor_summary_chars"), DEFAULT_ANCHOR_SUMMARY_CHARS, 120, 4000)
+    is_question = event_type == "question"
+    default_anchor_chars = DEFAULT_QUESTION_ANCHOR_CHARS if is_question else DEFAULT_ANCHOR_SUMMARY_CHARS
+    default_anchor_bytes = MAX_QUESTION_ANCHOR_BYTES if is_question else MAX_ANCHOR_SUMMARY_BYTES
+    anchor_limit = _positive_int(fs.get("anchor_summary_chars"), default_anchor_chars, 120, 4000)
+    anchor_bytes = max(default_anchor_bytes, anchor_limit * 4)
     chunk_limit = _positive_int(fs.get("max_body_chars"), DEFAULT_MAX_BODY_CHARS, 400, 8000)
+    bump_after = _positive_int(fs.get("anchor_bump_seconds"), DEFAULT_ANCHOR_BUMP_SECONDS, 0, 86400)
+    mention = urgent_mention_prefix(cfg, chat_id, event_type)
     route = {"conversation_id": conversation_id, "project_root": str(project_root),
              "commander_id": commander_id, "commander_title": commander_title, "chat_id": chat_id}
     formatted = format_feishu_markdown(body)
@@ -509,7 +597,8 @@ def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, com
         first_id = ""
         last_result = {}
         for idx, chunk in enumerate(chunks, 1):
-            card = _chunk_card(title, subtitle, chunk, idx, len(chunks), template, footer)
+            piece = f"{mention}\n{chunk}" if (idx == 1 and mention) else chunk
+            card = _chunk_card(title, subtitle, piece, idx, len(chunks), template, footer)
             target_reply = reply_to_message_id if idx == 1 else first_id
             result = reply_app_message(token, target_reply, card, "interactive", domain) if target_reply else {}
             if not result.get("ok"):
@@ -523,8 +612,8 @@ def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, com
         return {**last_result, "root_message_id": first_id}
 
     if mode == "thread":
-        anchor_body, was_summarized = make_anchor_summary(formatted, anchor_limit, MAX_ANCHOR_SUMMARY_BYTES,
-                                                          has_thread_detail=True)
+        anchor_body, was_summarized = make_anchor_summary(formatted, anchor_limit, anchor_bytes,
+                                                          has_thread_detail=True, preserve_tail=is_question)
     else:
         anchor_body, was_summarized = make_anchor_summary(formatted, chunk_limit, MAX_CARD_BODY_BYTES,
                                                           has_thread_detail=False)
@@ -533,35 +622,63 @@ def deliver_session_card(cfg, token, chat_id, conversation_id, project_root, com
     # processes and bridge threads so simultaneous events cannot create two roots
     # or overwrite each other's history.
     with json_lock(SESSION_THREADS_PATH):
-        session = get_session_thread(chat_id, conversation_id)
+        sessions = read_json(SESSION_THREADS_PATH)
+        key = f"{chat_id}::{conversation_id}"
+        session = sessions.get(key) if isinstance(sessions.get(key), dict) else {}
         root_id = session.get("root_message_id", "")
         history = session.get("history", [])
         if not isinstance(history, list):
             history = []
+        now = time.time()
+        anchor_created_at = float(session.get("anchor_created_at") or 0)
         preview = " ".join(formatted.split())
         if len(preview) > 80:
             preview = preview[:79].rstrip() + "…"
         label = {"question": "❓ 提问", "error": "❌ 异常", "turn_done": "✅ 完成",
                  "codex_worker": "🔧 Codex"}.get(event_type, event_type)
         history = [*history, f"{time.strftime('%H:%M')} {label} · {preview}"][-5:]
-        anchor = build_session_anchor_card(title, subtitle, anchor_body, template, history, footer)
-        updated = bool(root_id and update_app_card(token, root_id, anchor, domain).get("ok"))
+        bump_eligible = mode == "thread" and (event_type in ("question", "error") or bump_anchor)
+        buried_by_other = False
+        if root_id and bump_eligible:
+            prefix = f"{chat_id}::"
+            buried_by_other = any(
+                other_key != key and other_key.startswith(prefix) and isinstance(other_val, dict)
+                and float(other_val.get("anchor_created_at") or 0) > anchor_created_at
+                for other_key, other_val in sessions.items()
+            )
+        stale_anchor = bool(root_id and bump_eligible and (now - anchor_created_at) >= bump_after)
+        should_bump = bool(root_id and bump_eligible and (buried_by_other or stale_anchor))
+        patch_anchor = build_session_anchor_card(title, subtitle, anchor_body, template, history, footer)
+        updated = False
+        if root_id and not should_bump:
+            updated = bool(update_app_card(token, root_id, patch_anchor, domain).get("ok"))
         if not updated:
-            result = send_app_card(token, chat_id, anchor, domain)
+            new_body = f"{mention}\n{anchor_body}" if mention else anchor_body
+            new_anchor = build_session_anchor_card(title, subtitle, new_body, template, history, footer)
+            result = send_app_card(token, chat_id, new_anchor, domain)
             if not result.get("ok"):
                 return result
             root_id = result["message_id"]
-        _save_session_thread(chat_id, conversation_id, {"root_message_id": root_id, "history": history})
+            anchor_created_at = now
+        _save_session_thread(chat_id, conversation_id, {
+            "root_message_id": root_id,
+            "history": history,
+            "anchor_created_at": anchor_created_at,
+        })
         record_message_route(root_id, route)
 
-    urgent = event_type in ("question", "error") or force_feishu
+    urgent = event_type in ("question", "error") or force_feishu or bump_anchor
     if mode == "thread" and (was_summarized or (updated and urgent)):
         # Always post threaded updates under the session's root anchor so a
         # top-level quote-reply cannot spawn an orphan second thread.
+        # Add @mention on chunk 1 only when the anchor was patched in-place
+        # (a freshly created/bumped anchor already included the mention).
+        thread_mention = mention if updated else ""
         last_result = {}
         fallback_target = ""
         for idx, chunk in enumerate(chunks, 1):
-            card = _chunk_card(title, subtitle, chunk, idx, len(chunks), template, footer)
+            piece = f"{thread_mention}\n{chunk}" if (idx == 1 and thread_mention) else chunk
+            card = _chunk_card(title, subtitle, piece, idx, len(chunks), template, footer)
             if fallback_target:
                 result = reply_app_message(token, fallback_target, card, "interactive", domain)
             else:

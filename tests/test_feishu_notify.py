@@ -1155,6 +1155,235 @@ class FeishuTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, str(path), "--help"], capture_output=True, text=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_preinvocation_zero_indexed_preserves_timer_across_tool_calls(self):
+        self.hook("PreInvocation", invocationNum=0, lastUserInput="2")
+        original = time.time() - 25
+        notify.update_state(self.conv, started_at=original)
+        # Follow-up model calls in the same turn (invocationNum=1, 2) must NOT reset started_at.
+        self.hook("PreInvocation", invocationNum=1, lastUserInput="2")
+        self.hook("PreInvocation", invocationNum=2, lastUserInput="2")
+        self.assertAlmostEqual(notify.load_state(self.conv)["started_at"], original, places=3)
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="合并发布完成。"):
+            self.hook("Stop")
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[3], "turn_done")
+        # Next turn's invocationNum=0 sets a fresh started_at.
+        self.hook("PreInvocation", invocationNum=0, lastUserInput="2")
+        self.assertGreater(notify.load_state(self.conv)["started_at"], original + 20)
+
+    def test_background_task_completion_notifies_even_for_short_summary_and_bumps_anchor(self):
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="已派出后台发布工程师。"):
+            notify.update_state(self.conv, started_at=time.time() - 5)
+            self.hook("Stop", fullyIdle=False)
+            spawn.assert_not_called()
+            self.assertTrue(notify.load_state(self.conv)["had_background_task"])
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="仍在正常推进中。"):
+            notify.update_state(self.conv, started_at=time.time() - 6)
+            self.hook("Stop", fullyIdle=False)
+            spawn.assert_not_called()
+            self.assertTrue(notify.load_state(self.conv)["had_background_task"])
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="v1.5.0 已发版收官，集群空闲。"):
+            notify.update_state(self.conv, started_at=time.time() - 4)
+            self.hook("Stop", fullyIdle=True)
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[3], "turn_done")
+            self.assertIn("后台任务完成", spawn.call_args.args[1])
+            self.assertEqual(spawn.call_args.kwargs, {"bump_anchor": True})
+            self.assertFalse(notify.load_state(self.conv)["had_background_task"])
+        # Short fullyIdle=False followed by bare fullyIdle=True with SAME stale reply (no new turn) must NOT fire!
+        with patch.object(notify, "spawn_delivery") as spawn, \
+             patch.object(notify, "extract_last_assistant_text", return_value="已提交后台任务。"):
+            notify.update_state(self.conv, started_at=time.time() - 3)
+            self.hook("Stop", fullyIdle=False)
+            spawn.assert_not_called()
+            self.assertTrue(notify.load_state(self.conv)["had_background_task"])
+            self.hook("Stop", fullyIdle=True)
+            spawn.assert_not_called()
+            self.assertFalse(notify.load_state(self.conv)["had_background_task"])
+        # USER_CANCELED clears had_background_task without notifying.
+        notify.update_state(self.conv, had_background_task=True)
+        with patch.object(notify, "spawn_delivery") as spawn:
+            self.hook("Stop", terminationReason="USER_CANCELED", fullyIdle=False)
+            spawn.assert_not_called()
+            self.assertFalse(notify.load_state(self.conv)["had_background_task"])
+        # CLI --deliver --bump-anchor forwards bump_anchor=True.
+        with patch.object(sys, "argv", ["notify_user.py", "--deliver", "--title", "T", "--body", "B", "--bump-anchor"]), \
+             patch.object(notify, "deliver_now") as deliver:
+            self.assertEqual(notify.main(), 0)
+            self.assertTrue(deliver.call_args.kwargs["bump_anchor"])
+
+    def test_looks_like_question_extended_prompts_window_and_url_exclusion(self):
+        menu_prompt = (
+            "一屏落盘状态\n" + ("细节说明。\n" * 40)
+            + "下一步随时可以切回科研主线（按优先级列出，直接报编号即可）：\n"
+            + "1. todo-64 Stage 27 激发态（" + "说明" * 60 + "）。\n"
+            + "2. todo-74 Layer L2 金属动力学（" + "说明" * 60 + "）。\n"
+            + "3. 启动专项 P2 探索（" + "说明" * 60 + "）。"
+        )
+        self.assertTrue(notify.looks_like_question(menu_prompt))
+        self.assertTrue(notify.looks_like_question("请拍板选择后续路线：\n- 选项 A\n- 选项 B"))
+        self.assertTrue(notify.looks_like_question("回复 1/2/3 即可继续。"))
+        self.assertTrue(notify.looks_like_question("等待你的确认后继续执行。"))
+        self.assertTrue(notify.looks_like_question("见 [报告](https://example.com/r?id=1)，是否需要合并？"))
+        self.assertTrue(notify.looks_like_question("Please confirm which branch to merge."))
+        # Question mark > 400 chars before long options list still matches inside 900-char window.
+        long_options = "你倾向哪一个方案？\n" + ("1. 方案详情" + "字" * 200 + "\n") * 2
+        self.assertGreater(len(long_options), 420)
+        self.assertTrue(notify.looks_like_question(long_options))
+        # URLs with '?' and plain numbered summaries must NOT trigger false positives.
+        plain_summary = (
+            "本轮已完成全部收口：\n"
+            "1. 提交代码至 https://example.com/repo?tab=commits&id=42。\n"
+            "2. 验证文件 file:///tmp/report.md?line=10 全绿。\n"
+            "3. 远端集群无残留作业。"
+        )
+        self.assertFalse(notify.looks_like_question(plain_summary))
+        self.assertFalse(notify.looks_like_question("发版工程师仍在正常推进，马上返回。"))
+
+    def test_subagent_transcript_suppressed_and_does_not_evict_parent_live_session(self):
+        sub_transcript = self.root / "subagent.jsonl"
+        sub_transcript.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "The following is a <SYSTEM_MESSAGE>...\n<SYSTEM_MESSAGE>\n[Message] sender=parent-123 content=Audit diff",
+            }, ensure_ascii=False) + "\n"
+            + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Audit done?"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        user_transcript = self.root / "commander.jsonl"
+        user_transcript.write_text(
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>"}) + "\n"
+            + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Need input?"}) + "\n",
+            encoding="utf-8",
+        )
+        # Register parent Commander live session first.
+        client.record_live_session("parent-123", 777, [777, 100], str(self.project))
+        with patch.object(client, "discover_ancestor_pids", return_value=(777, [777, 100])), \
+             patch.object(notify, "spawn_delivery") as spawn:
+            self.hook("PreInvocation", conversationId="sub-1", lastUserInput="", transcriptPath=str(sub_transcript))
+            self.hook("PreToolUse", conversationId="sub-1", lastUserInput="", transcriptPath=str(sub_transcript),
+                      toolCall={"name": "ask_question", "args": {"question": "Pick?"}})
+            self.hook("Stop", conversationId="sub-1", lastUserInput="", transcriptPath=str(sub_transcript))
+            self.hook("Stop", conversationId="sub-1", lastUserInput="", transcriptPath=str(sub_transcript),
+                      terminationReason="ERROR", error="boom")
+            spawn.assert_not_called()
+        # Large (>20 KiB) subagent first line is still detected cleanly without truncation bypass.
+        big_sub = self.root / "big_subagent.jsonl"
+        big_sub.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "<SYSTEM_MESSAGE>\n[Message] sender=parent-123 content=" + ("x" * 24000),
+            }) + "\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(notify.is_subagent_session({"transcriptPath": str(big_sub), "lastUserInput": ""}))
+        # Parent live session must NOT have been evicted by the subagent sharing PID 777.
+        self.assertEqual(client.lookup_live_session("parent-123")["agy_pid"], 777)
+        self.assertEqual(client.lookup_live_session("sub-1"), {})
+        # Explicit opt-in notifies subagents; non-empty lastUserInput or USER_EXPLICIT always notifies.
+        self.cfg["notify_subagents"] = True
+        self.save_config()
+        with patch.object(notify, "spawn_delivery") as spawn:
+            self.hook("Stop", conversationId="sub-1", lastUserInput="", transcriptPath=str(sub_transcript))
+            spawn.assert_called_once()
+        self.cfg["notify_subagents"] = False
+        self.save_config()
+        with patch.object(notify, "spawn_delivery") as spawn:
+            self.hook("Stop", conversationId="cmd-user", lastUserInput="hi", transcriptPath=str(user_transcript))
+            spawn.assert_called_once()
+
+    def test_stale_or_buried_anchor_bumps_with_mention_and_question_preserves_tail(self):
+        self.cfg["feishu"]["allowed_open_ids"] = ["ou_user123"]
+        long_q = (
+            "### 总体裁决\nStage 2B 三臂决战已全部完赛并触发终局 RED 止损。\n\n"
+            + ("中间详细评测与消融对比数据说明段落。\n" * 60)
+            + "\n### 下一步决策\n请你拍板选择后续路线：\n"
+            + "- 选项 A：启动 V2 物理骨架。\n"
+            + "- 选项 B：直接收窄 V1 声称。\n你倾向选 A 还是 B？"
+        )
+        # 1. Brand-new long question card preserves both opening & closing question and mentions user once.
+        with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "root-1"}) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
+             patch.object(client, "reply_app_message_threaded", return_value={"ok": True, "message_id": "th-1"}) as reply:
+            res = self.deliver_session("question", body=long_q)
+            self.assertEqual(res["root_message_id"], "root-1")
+            send.assert_called_once()
+            update.assert_not_called()
+            reply.assert_called_once()
+            anchor_md = send.call_args.args[2]["elements"][0]["content"]
+            thread_md = reply.call_args.args[2]["elements"][0]["content"]
+            self.assertIn("<at id=ou_user123></at>", anchor_md)
+            self.assertIn("总体裁决", anchor_md)
+            self.assertIn("你倾向选 A 还是 B？", anchor_md)
+            self.assertIn("已折叠进话题回复", anchor_md)
+            # Do not double-mention in the immediate detail thread under a brand-new anchor.
+            self.assertNotIn("<at id=ou_user123></at>", thread_md)
+            # 2. Rapid follow-up question on the same unburied anchor patches in-place and mentions in thread reply.
+            res2 = self.deliver_session("question", body="需要现在 push 吗？")
+            self.assertEqual(res2["root_message_id"], "root-1")
+            update.assert_called_once()
+            self.assertIn("<at id=ou_user123></at>", reply.call_args.args[2]["elements"][0]["content"])
+        # 3. Another session posts a newer anchor in the same group chat -> buries root-1.
+        with patch.object(client, "send_app_card", return_value={"ok": True, "message_id": "other-root"}):
+            self.deliver_session("turn_done", conversation_id="other-conv", body="Other session update")
+        # Routine turn_done on self.conv still patches root-1 (no spam), while urgent question bumps to root-2!
+        with patch.object(client, "send_app_card", side_effect=[
+            {"ok": True, "message_id": "root-2"}, {"ok": True, "message_id": "root-3"}]) as send, \
+             patch.object(client, "update_app_card", return_value={"ok": True}) as update, \
+             patch.object(client, "reply_app_message_threaded", return_value={"ok": True, "message_id": "th-2"}) as reply:
+            routine = self.deliver_session("turn_done", body="普通进度汇报")
+            self.assertEqual(routine["root_message_id"], "root-1")
+            update.assert_called_once()
+            send.assert_not_called()
+            bumped = client.deliver_session_card(
+                self.cfg, "tok", "example-chat", self.conv, str(self.project), "cmd-3", "Research",
+                "Title", "Sub", "请确认是否继续？", "orange", "question", "Footer", bump_anchor=False)
+            self.assertEqual(bumped["root_message_id"], "root-2")
+            self.assertEqual(send.call_count, 1)
+            self.assertIn("<at id=ou_user123></at>", send.call_args.args[2]["elements"][0]["content"])
+            reply.assert_not_called()
+            # Old root-1 route remains routable.
+            self.assertEqual(client.lookup_message_route("root-1")["conversation_id"], self.conv)
+            # 4. Stale anchor (>= anchor_bump_seconds) with bump_anchor=True bumps even for turn_done (no @mention).
+            entry = client.get_session_thread("example-chat", self.conv)
+            entry["anchor_created_at"] = time.time() - 700
+            client.save_session_thread("example-chat", self.conv, entry)
+            bg_done = client.deliver_session_card(
+                self.cfg, "tok", "example-chat", self.conv, str(self.project), "cmd-3", "Research",
+                "Title", "后台任务完成", "全部测试通过。", "blue", "turn_done", "Footer", bump_anchor=True)
+            self.assertEqual(bg_done["root_message_id"], "root-3")
+            self.assertEqual(send.call_count, 2)
+            self.assertNotIn("<at id=", send.call_args.args[2]["elements"][0]["content"])
+        # 5. DM chat (ou_...) and mention_on_urgent=False omit <at>.
+        self.assertEqual(client.urgent_mention_prefix(self.cfg, "ou_direct", "question"), "")
+        self.cfg["feishu"]["mention_on_urgent"] = False
+        self.assertEqual(client.urgent_mention_prefix(self.cfg, "example-chat", "question"), "")
+        # 6. preserve_tail code-fence balancing when excerpt cuts mid-codeblock before a second fenced block.
+        fenced_q = (
+            "### 结论\n前面是概览。\n```python\n"
+            + ("print('middle line')\n" * 40)
+            + "```\n接下来是说明与命令：\n```bash\necho ok\n```\n请确认是否执行？"
+        )
+        fenced_sum, was_fsum = client.make_anchor_summary(fenced_q, max_chars=420, max_bytes=2000,
+                                                          has_thread_detail=True, preserve_tail=True)
+        self.assertTrue(was_fsum)
+        self.assertEqual(fenced_sum.count("```") % 2, 0)
+        self.assertIn("请确认是否执行？", fenced_sum)
+        self.assertLessEqual(len(fenced_sum), 420)
+        # Tiny max_chars falls back cleanly to head-only within bounds.
+        tiny_sum, was_tsum = client.make_anchor_summary(fenced_q, max_chars=120, max_bytes=400,
+                                                        has_thread_detail=True, preserve_tail=True)
+        self.assertTrue(was_tsum)
+        self.assertLessEqual(len(tiny_sum), 120)
+
 
 if __name__ == "__main__":
     unittest.main()

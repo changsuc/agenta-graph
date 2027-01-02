@@ -119,12 +119,65 @@ def clean_preview(text: str, limit: int = 120) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
+_URL_RE = re.compile(r"(?:https?|file)://[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]+")
+_ACTION_PROMPT_RE = re.compile(
+    r"(?:"
+    r"直接(?:报|回复)编号|报编号即可|回复编号|"
+    r"请(?:你|您)?(?:拍板|选择|确认|回复|告知|决定|指示)|"
+    r"回复\s*[A-Za-z0-9/、，, ]{1,12}\s*(?:即可|继续|开始|执行|启动)|"
+    r"选\s*[A-Za-z0-9]\s*(?:还是|或)\s*[A-Za-z0-9]|"
+    r"等待(?:你|您)的?(?:确认|回复|选择|决定|指示|拍板)|"
+    r"\bplease\s+(?:confirm|choose|select|reply|let\s+me\s+know)\b|"
+    r"\breply\s+with\s+(?:a\s+)?(?:number|option|choice)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def looks_like_question(text: str) -> bool:
     if not text:
         return False
-    # Inspect the last ~400 chars where closing questions live
-    tail = text[-400:]
-    return ("？" in tail) or ("?" in tail)
+    # Inspect the last ~900 chars where closing questions and numbered choice menus live.
+    tail = _URL_RE.sub("", text[-900:])
+    if ("？" in tail) or ("?" in tail):
+        return True
+    return bool(_ACTION_PROMPT_RE.search(tail))
+
+
+def is_subagent_session(payload: Dict[str, Any]) -> bool:
+    """Return True when the session transcript belongs to an internal subagent."""
+    if str(payload.get("lastUserInput") or "").strip():
+        return False
+    transcript_path = str(payload.get("transcriptPath") or "")
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return False
+    try:
+        with open(transcript_path, "rb") as f:
+            head = f.read(524288).decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in head[:10]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            # Handle rare >512 KiB first JSON line truncated mid-record.
+            if ('"source": "SYSTEM"' in line or '"source":"SYSTEM"' in line or '"SYSTEM_MESSAGE"' in line) and (
+                "<SYSTEM_MESSAGE>" in line or "sender=" in line
+            ):
+                return True
+            continue
+        if not isinstance(obj, dict):
+            continue
+        src = str(obj.get("source") or "").upper()
+        typ = str(obj.get("type") or "").upper()
+        content = str(obj.get("content") or "")
+        if (src == "SYSTEM" or typ == "SYSTEM_MESSAGE") and ("<SYSTEM_MESSAGE>" in content or "sender=" in content):
+            return True
+        return False
+    return False
 
 
 def find_terminal_notifier() -> Optional[str]:
@@ -163,7 +216,8 @@ def send_macos(title: str, subtitle: str, body: str, sound: str, activate_bundle
 
 
 def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="",
-                   conversation_id="", chat_id="", reply_to_message_id="", force_feishu=False):
+                   conversation_id="", chat_id="", reply_to_message_id="", force_feishu=False,
+                   bump_anchor=False):
     fs = cfg.get("feishu") or {}
     if (not cfg.get("enabled", True) or not fs.get("enabled") or
             (not force_feishu and not feishu.should_notify_feishu_event(cfg, event_type))):
@@ -196,7 +250,7 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
             return feishu.deliver_session_card(cfg, token, target, conversation_id, project,
                                                commander.get("id", ""), commander.get("title", ""),
                                                title, subtitle, body, template, event_type, footer,
-                                               reply_to_message_id, force_feishu)
+                                               reply_to_message_id, force_feishu, bump_anchor=bump_anchor)
         safe_body, _ = feishu.make_anchor_summary(body, feishu.DEFAULT_MAX_BODY_CHARS,
                                                   feishu.MAX_CARD_BODY_BYTES, has_thread_detail=False)
         card = feishu.build_card(title, subtitle, safe_body, template, footer)
@@ -215,7 +269,8 @@ def deliver_feishu(cfg, title, subtitle, body, event_type="turn_done", project="
 
 
 def deliver_now(title, subtitle, body, event_type="turn_done", project="", conversation_id="",
-                chat_id="", skip_feishu=False, reply_to_message_id="", force_feishu=False):
+                chat_id="", skip_feishu=False, reply_to_message_id="", force_feishu=False,
+                bump_anchor=False):
     cfg = load_config()
     if not cfg.get("enabled", True):
         return
@@ -228,11 +283,12 @@ def deliver_now(title, subtitle, body, event_type="turn_done", project="", conve
             pass
     if force_feishu or not skip_feishu:
         deliver_feishu(cfg, title, subtitle, body, event_type, project, conversation_id, chat_id,
-                       reply_to_message_id, force_feishu)
+                       reply_to_message_id, force_feishu, bump_anchor=bump_anchor)
 
 
 def spawn_delivery(title, subtitle, body, event_type="turn_done", project="", conversation_id="",
-                   skip_feishu=False, chat_id="", reply_to_message_id="", force_feishu=False):
+                   skip_feishu=False, chat_id="", reply_to_message_id="", force_feishu=False,
+                   bump_anchor=False):
     cmd = [sys.executable, str(Path(__file__).resolve()), "--deliver", "--title=" + title,
            "--subtitle=" + subtitle, "--event-type", event_type,
            "--project", project, "--conversation-id", conversation_id]
@@ -260,6 +316,8 @@ def spawn_delivery(title, subtitle, body, event_type="turn_done", project="", co
         cmd.extend(["--reply-to-message-id", reply_to_message_id])
     if force_feishu:
         cmd.append("--force-feishu")
+    if bump_anchor:
+        cmd.append("--bump-anchor")
     try:
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
@@ -302,7 +360,11 @@ def handle_hook() -> None:
     state_id = conversation_id or "default"
     cfg = load_config()
     bridge_exec = bool(os.environ.get("AGY_FEISHU_BRIDGE_EXEC"))
-    if event in ("PreInvocation", "PreToolUse", "Stop") and conversation_id not in ("", "default") and not bridge_exec:
+    subagent = is_subagent_session(payload)
+    if (event in ("PreInvocation", "PreToolUse", "Stop")
+            and conversation_id not in ("", "default")
+            and not bridge_exec
+            and not subagent):
         agy_pid, ancestors = feishu.discover_ancestor_pids()
         if agy_pid:
             try:
@@ -310,16 +372,22 @@ def handle_hook() -> None:
             except OSError:
                 pass  # An unavailable registry must not interrupt the TUI.
     if event == "PreInvocation":
-        st = load_state(state_id)
         user_input = str(payload.get("lastUserInput") or "")
-        if payload.get("invocationNum") == 1 or not st.get("started_at") or st.get("last_user_input") != user_input:
-            update_state(state_id, started_at=time.time(), last_user_input=user_input, notified_ask_at=0)
+        path = state_file(state_id)
+        with feishu.json_lock(path):
+            st = feishu.read_json(path)
+            if payload.get("invocationNum") == 0 or not st.get("started_at") or st.get("last_user_input") != user_input:
+                feishu.atomic_write_json(path, {
+                    **st, "started_at": time.time(), "last_user_input": user_input, "notified_ask_at": 0,
+                })
         print("{}")
         return
 
     if event == "PreToolUse":
         tool_call = payload.get("toolCall") or {}
-        if cfg.get("enabled", True) and tool_call.get("name") == "ask_question":
+        if (cfg.get("enabled", True)
+                and tool_call.get("name") == "ask_question"
+                and (not subagent or cfg.get("notify_subagents", False))):
             project = project_root(payload)
             update_state(state_id, notified_ask_at=time.time())
             spawn_delivery(f"Agy 等待确认 · {commander_label(project, conversation_id)}",
@@ -329,6 +397,9 @@ def handle_hook() -> None:
         return
 
     if event == "Stop":
+        if subagent and not cfg.get("notify_subagents", False):
+            print("{}")
+            return
         reason = str(payload.get("terminationReason") or "")
         fully_idle = bool(payload.get("fullyIdle", True))
         now = time.time()
@@ -348,6 +419,16 @@ def handle_hook() -> None:
         with feishu.json_lock(path):
             st = feishu.read_json(path)
             changes = {"started_at": 0}
+            if reason == "USER_CANCELED":
+                changes.update(had_background_task=False, last_bg_sig="")
+            elif not fully_idle:
+                changes["had_background_task"] = True
+                if sig:
+                    changes["last_bg_sig"] = sig
+            else:
+                changes.update(had_background_task=False, last_bg_sig="")
+            had_bg = bool(st.get("had_background_task"))
+            last_bg_sig = str(st.get("last_bg_sig") or "")
             force_reply = False
             reply_options = {}
             if not bridge_exec:
@@ -366,6 +447,8 @@ def handle_hook() -> None:
                 skip_feishu = not force_reply and bridge_handled_turn(st, now)
                 bg_note = "" if fully_idle else "后台任务运行中"
                 duplicate = not force_reply and bool(sig) and started_at == 0 and st.get("last_stop_sig") == sig
+                stale_bg = started_at == 0 and bool(sig) and last_bg_sig == sig
+                bg_completed = had_bg and fully_idle and bool(reply) and not duplicate and not stale_bg
                 if reason == "ERROR":
                     if not duplicate:
                         changes.update(last_stop_sig=sig, last_stop_at=now)
@@ -375,14 +458,22 @@ def handle_hook() -> None:
                     if ask_suppressed and sig:
                         changes.update(last_stop_sig=sig, last_stop_at=now)
                     should_send = not duplicate and (
-                        force_reply or (has_q and not ask_suppressed) or (not has_q and elapsed >= min_turn)
+                        force_reply
+                        or (has_q and not ask_suppressed)
+                        or (not has_q and (elapsed >= min_turn or bg_completed))
                     )
                     if should_send:
                         if sig:
                             changes.update(last_stop_sig=sig, last_stop_at=now)
+                        if bg_completed:
+                            reply_options = {**reply_options, "bump_anchor": True}
                         duration = f"耗时 {int(elapsed)}s" if elapsed >= 1 else ""
-                        subtitle = (" · ".join(filter(None, ("等待你确认", bg_note))) if has_q
-                                    else " · ".join(filter(None, ("本轮完成", duration, bg_note))))
+                        if has_q:
+                            subtitle = " · ".join(filter(None, ("等待你确认", bg_note)))
+                        elif bg_completed:
+                            subtitle = " · ".join(filter(None, ("后台任务完成", duration)))
+                        else:
+                            subtitle = " · ".join(filter(None, ("本轮完成", duration, bg_note)))
                         delivery = ("question" if has_q else "turn_done", subtitle,
                                     reply or "当前回合已完成，等待你的下一步指令。", skip_feishu, reply_options)
             feishu.atomic_write_json(path, {**st, **changes})
@@ -406,6 +497,7 @@ def main() -> int:
     parser.add_argument("--skip-feishu", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reply-to-message-id", default="")
     parser.add_argument("--force-feishu", action="store_true")
+    parser.add_argument("--bump-anchor", action="store_true")
     parser.add_argument("--title", default="")
     parser.add_argument("--subtitle", default="")
     parser.add_argument("--body", default="")
@@ -442,7 +534,8 @@ def main() -> int:
                 except OSError:
                     pass
         deliver_now(args.title, args.subtitle, body, args.event_type, args.project,
-                    args.conversation_id, args.chat_id, args.skip_feishu, args.reply_to_message_id, args.force_feishu)
+                    args.conversation_id, args.chat_id, args.skip_feishu, args.reply_to_message_id,
+                    args.force_feishu, bump_anchor=args.bump_anchor)
     else:
         handle_hook()
     return 0
